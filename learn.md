@@ -1,4 +1,8 @@
-# 确定性部署合约Create2Factory
+# EIP7702解析
+
+仓库地址：https://github.com/HikariShine/account-abstraction/tree/learning
+
+## 确定性部署合约Create2Factory
 
 在 Create2Factory.ts中，直接使用合约地址：0x4e59b44847b379578588920ca78fbf26c0b4956c 来实现确定性部署，他在每个链上都有部署，代码在仓库：https://github.com/Arachnid/deterministic-deployment-proxy
 
@@ -39,3 +43,736 @@ RETURN  // 从0x0c的offset开始返回20个字节，也就是合约地址，返
 ```
 也就是说tx传入的数据，第一个unint256为salt，后面是字节码，最后返回的是部署好的地址，这就是一个确定性部署工厂合约。
 
+## 原debugtrace脚本的问题及CREATE2的执行
+
+原来的debug trace脚本如下：
+```
+{
+        retVal: [],
+        opcodeSeperator: " ",
+        operateSeperator: ", ",
+        returnValueSeperator: ": ",
+        prevLog: {0: {op: "", index: -1, stack: []}, "depth": 0}, // key的索引是depth，op代表上一步的命令，index代表当前depth上一步的索引，stack代表上一步的栈
+        // result is invoked when all the opcodes have been iterated over and returns
+        // the final result of the tracing.
+        result: function() { return this.retVal; },
+        // fault is invoked when the actual execution of an opcode fails.
+        fault: function(log, db) { },
+        // step is invoked for every opcode that the VM executes.
+        step: function(log, db) {
+          if (this.prevLog.depth > log.getDepth()) { // 上一个的depth大于当前depth，说明是方法返回，清除之前的栈
+            this.prevLog[this.prevLog.depth] = undefined
+          } else if (this.prevLog.depth < log.getDepth()) { // 进入方法调用
+            this.prevLog[this.prevLog.depth].index = this.retVal.length - 1
+          }
+          currentStackPrevLog = this.prevLog[log.getDepth()]
+          if (currentStackPrevLog !== undefined) { // 如果当前栈内容是空，表示是刚进入这一个级别的栈，是step into，则不需要对上一步做任何操作
+            switch(currentStackPrevLog.op) {
+            case "ADD": case "MUL": case "SUB": case "DIV": case "SDIV": case "MOD": case "SMOD": case "ADDMOD": case "MULMOD": case "EXP":
+            case "SIGNEXTEND": case "LT": case "GT": case "SLT": case "SGT": case "EQ": case "ISZERO": case "AND": case "OR": case "XOR":
+            case "NOT": case "BYTE": case "SHL": case "SHR": case "SAR": case "SHA3": case "KECCAK256": case "ADDRESS": case "BALANCE": case "ORIGIN": case "CALLER":
+            case "CALLVALUE": case "CALLDATALOAD": case "CALLDATASIZE": case "CODESIZE": case "GASPRICE": case "EXTCODESIZE":
+            case "RETURNDATASIZE": case "EXTCODEHASH": case "BLOCKHASH": case "COINBASE": case "TIMESTAMP": case "NUMBER": case "DIFFICULTY":
+            case "GASLIMIT": case "CHAINID": case "SELFBALANCE": case "BASEFEE": case "BLOBBASEFEE": case "MLOAD": case "SLOAD": case "TLOAD": case "PC": case "MSIZE": case "BLOBHASH": case "CLZ":
+            case "GAS": case "PREVRANDAO":
+              this.retVal[currentStackPrevLog.index] = this.retVal[currentStackPrevLog.index] + this.returnValueSeperator + bigInt(log.stack.peek(0)).toString(16);
+              break;
+            case "RETURNDATACOPY":
+              offset = currentStackPrevLog.stack[0];
+              length = currentStackPrevLog.stack[1];
+              this.retVal[currentStackPrevLog.index] = this.retVal[currentStackPrevLog.index] + this.returnValueSeperator + toHex(log.memory.slice(offset, offset + length));
+              break;
+            case "CREATE": // 这个待确认
+              this.retVal[currentStackPrevLog.index] = this.retVal[currentStackPrevLog.index] + this.returnValueSeperator + bigInt(log.stack.peek(0)).toString(16);
+              break;
+            case "CREATE2": // CREATE2返回的栈是合约地址
+              this.retVal[currentStackPrevLog.index] = this.retVal[currentStackPrevLog.index] + this.returnValueSeperator + bigInt(log.stack.peek(0)).toString(16);
+              break;
+            case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":
+              offset = currentStackPrevLog.stack[0];
+              length = currentStackPrevLog.stack[1];
+              this.retVal[currentStackPrevLog.index] = this.retVal[currentStackPrevLog.index] + this.returnValueSeperator + bigInt(log.stack.peek(0)).toString(16) + this.operateSeperator + toHex(log.memory.slice(offset, offset + length));
+              break;
+            }
+          }
+          this.prevLog.depth = log.getDepth()
+          this.prevLog[log.getDepth()] = {op: log.op.toString(), stack: [], index: -1};
+          operator = "";
+          opcodeText = " ".repeat((log.getDepth() - 1) * 2) + bigInt(log.getGas()).toString(16) + "> " + log.op.toString();
+          switch(log.op.toString()) {
+            case "ADDRESS": case "ORIGIN": case "CALLER": case "CALLVALUE": case "CALLDATASIZE": case "CODESIZE": case "GASPRICE": case "RETURNDATASIZE":
+            case "COINBASE": case "TIMESTAMP": case "NUMBER": case "DIFFICULTY": case "GASLIMIT": case "CHAINID": case "SELFBALANCE": case "BASEFEE": case "BLOBBASEFEE":
+            case "PC": case "MSIZE": case "GAS": case "STOP": case "PREVRANDAO":
+            // case "JUMPDEST":
+                this.retVal.push(opcodeText);
+                break;
+            case "ISZERO": case "NOT": case "BALANCE": case "EXTCODESIZE": case "EXTCODEHASH": case "BLOCKHASH":
+            case "MLOAD": case "SLOAD": case "TLOAD": case "SELFDESTRUCT": case "CALLDATALOAD": case "BLOBHASH": case "CLZ":
+            // case "JUMP": case "POP":
+                this.retVal.push(opcodeText + this.opcodeSeperator + bigInt(log.stack.peek(0)).toString(16));
+                break;
+            case "ADD": case "MUL": case "ADD": case "SUB": case "DIV": case "SDIV": case "MOD": case "SMOD": case "EXP": case "SIGNEXTEND":
+            case "LT": case "GT": case "SLT": case "SGT": case "EQ": case "AND": case "OR": case "XOR": case "BYTE": case "SHL": case "SHR": case "SAR":
+            case "MSTORE": case "MSTORE8": case "SSTORE": case "TSTORE": case "JUMPI":
+                this.retVal.push(opcodeText + this.opcodeSeperator + bigInt(log.stack.peek(0)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(1)).toString(16));
+                break;
+            case "ADDMOD": case "MULMOD": case "CODECOPY":
+                this.retVal.push(opcodeText + this.opcodeSeperator + bigInt(log.stack.peek(0)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(1)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(2)).toString(16));
+                break;
+            case "SHA3": case "KECCAK256":
+                offset = log.stack.peek(0).valueOf();
+                length = log.stack.peek(1).valueOf();
+                this.retVal.push(opcodeText + this.opcodeSeperator + toHex(log.memory.slice(offset, offset + length)));
+                break;
+            case "MCOPY":
+                destOffset = log.stack.peek(0).valueOf();
+                offset = log.stack.peek(1).valueOf();
+                length = log.stack.peek(2).valueOf();
+                this.retVal.push(opcodeText + this.opcodeSeperator + destOffset + this.operateSeperator + toHex(log.memory.slice(offset, offset + length)));
+                break;
+            case "CALLDATACOPY":
+                destOffset = log.stack.peek(0).valueOf();
+                offset = log.stack.peek(1).valueOf();
+                length = log.stack.peek(2).valueOf();
+                this.retVal.push(opcodeText + this.opcodeSeperator + destOffset + this.operateSeperator + offset + this.operateSeperator + length + this.operateSeperator + toHex(log.contract.getInput()).substring(offset * 2 + 2, offset * 2 + length * 2 + 2));
+                break;
+            case "EXTCODECOPY":
+                this.retVal.push(opcodeText + this.opcodeSeperator + bigInt(log.stack.peek(0)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(1)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(2)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(3)).toString(16));
+                break;
+            case "RETURNDATACOPY":
+                this.prevLog[log.getDepth()].stack.push(log.stack.peek(1).valueOf());
+                this.prevLog[log.getDepth()].stack.push(log.stack.peek(2).valueOf());
+                this.retVal.push(opcodeText + this.opcodeSeperator + bigInt(log.stack.peek(0)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(1)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(2)).toString(16));
+                break;
+            case "CREATE":
+                offset = log.stack.peek(1).valueOf();
+                length = log.stack.peek(2).valueOf();
+                this.retVal.push(opcodeText + this.opcodeSeperator + bigInt(log.stack.peek(0)).toString(16) + this.operateSeperator + toHex(log.memory.slice(offset, offset + length)));
+                break;
+            case "CREATE2":
+                offset = log.stack.peek(1).valueOf();
+                length = log.stack.peek(2).valueOf();
+                this.retVal.push(opcodeText + this.opcodeSeperator + bigInt(log.stack.peek(0)).toString(16) + this.operateSeperator + bigInt(log.stack.peek(3)).toString(16) + this.operateSeperator + toHex(log.memory.slice(offset, offset + length)));
+                break;
+            case "RETURN":
+                offset = log.stack.peek(0).valueOf();
+                length = log.stack.peek(1).valueOf();
+                this.retVal.push(opcodeText + this.opcodeSeperator + toHex(log.memory.slice(offset, offset + length)));
+                break;
+            case "REVERT":
+                offset = log.stack.peek(0).valueOf();
+                length = log.stack.peek(1).valueOf();
+                this.retVal.push(opcodeText + this.opcodeSeperator + toHex(log.memory.slice(offset, offset + length)));
+                break;
+            case "CALL": case "CALLCODE":
+                gas = bigInt(log.stack.peek(0)).toString(16);
+                addr = bigInt(log.stack.peek(1)).toString(16);
+                value = bigInt(log.stack.peek(2)).toString(16);
+                offset = log.stack.peek(3).valueOf();
+                length = log.stack.peek(4).valueOf();
+                this.prevLog[log.getDepth()].stack.push(log.stack.peek(5).valueOf());
+                this.prevLog[log.getDepth()].stack.push(log.stack.peek(6).valueOf());
+                this.retVal.push(opcodeText + this.opcodeSeperator  + addr + this.operateSeperator + value + this.operateSeperator + gas + this.operateSeperator + toHex(log.memory.slice(offset, offset + length)));
+                break;
+            case "DELEGATECALL": case "STATICCALL":
+                gas = bigInt(log.stack.peek(0)).toString(16);
+                addr = bigInt(log.stack.peek(1)).toString(16);
+                offset = log.stack.peek(2).valueOf();
+                length = log.stack.peek(3).valueOf();
+                this.prevLog[log.getDepth()].stack.push(log.stack.peek(4).valueOf());
+                this.prevLog[log.getDepth()].stack.push(log.stack.peek(5).valueOf());
+                this.retVal.push(opcodeText + this.opcodeSeperator  + addr + this.operateSeperator + gas + this.operateSeperator + toHex(log.memory.slice(offset, offset + length)));
+                break;
+            case "LOG4":
+                operator = this.operateSeperator + bigInt(log.stack.peek(5)).toString(16);
+            case "LOG3":
+                operator = this.operateSeperator + bigInt(log.stack.peek(4)).toString(16) + operator;
+            case "LOG2":
+                operator = this.operateSeperator + bigInt(log.stack.peek(3)).toString(16) + operator;
+            case "LOG1":
+                operator = this.operateSeperator + bigInt(log.stack.peek(2)).toString(16) + operator;
+            case "LOG0":
+                offset = log.stack.peek(0).valueOf();
+                length = log.stack.peek(1).valueOf();
+                operator = toHex(log.memory.slice(offset, offset + length)) + operator;
+                this.retVal.push(opcodeText + this.opcodeSeperator + operator);
+                break;
+            default: break;
+            }
+        this.prevLog[log.getDepth()].index = this.retVal.length - 1; // 每次最后，需要把上一个栈的最后一条索引更新为retVal的索引
+        }
+      }
+```
+
+这里再提一句，create2命令传过去的字节码内容，过程是先创建一个合约，这个合约地址提前确定。然后把create2参数字节码作为这个合约的字节码，开始执行。注意这个是临时的，要求这个字节码最后使用RETURN指令返回内存位置和长度，这个返回值会重新覆盖这个新合约的code，并永久保存到链上。
+
+另外create和create2和其他call不一样的在于，他们的return是字节码，需要部署到链上，同时他们自身会在调用结束时把刚才的合约地址放到栈顶，这个是create和create2指令自带的功能。
+
+# 几种常见编码方式
+
+RLP编码：是以太坊中用于序列化数据的主要编码方案，如和链上交互时的交易数据就是RLP编码，之后再对编码数据做签名提交。还有CREATE合约地址计算，也是用RLP编码
+
+ABI编码：和区块链合约方法交互时传入的方法参数编码方式
+
+solidity字节码执行中的字符串编码：
+1. 短字符串的存储优化（EVM存储布局）。规则（EIP-1153 / Solc 0.8.13+）长度 ≤ 31 字节：
+- 长度 ≤ 31 字节：存储在单个存储槽中
+- 格式：[数据][长度*2]（小端存储）
+
+solidity storage编码：对于数组等不定长类型的编码：
+
+
+# selfdestruct的余额转移
+
+这个转移是强制的，如果对方是一个合约，也不会触发对方的receive方法。
+
+# 尝试使用EIP7702的一个交易
+
+https://bscscan.com/tx/0x8aa739480d5b43c0eff4e2fbc13185ec4e0232a5f0f250441b083d947d8f18c1
+
+里面包含了两个功能：
+1. 设置自己的代理合约为metamask的代理合约：0x63c0c19a282a1B52b07dD5a65b58948A07DAE32B
+2. 调用自己的execute(bytes32 proposalId, bytes actions) 方法，使用代理合约执行交易
+
+这里直接授权加交易同时执行了，钱包端做的事情是把这两个交易合并数据并加签生成调用参数，然后调用自己传入这个数据(实际上可以用其他的账号发起这个交易，因为我这里的数据都是用当前账号签名的，也就是可以让别人代付手续费，最后从我的交易中扣除这个手续费即可)
+
+事务数据在eip7702tx.txt，通过curl查看事务详情：
+```
+curl --location --request GET 'https://api.zan.top/bsc-mainnet' \
+--header 'Content-Type: application/json' \
+--data '{
+    "jsonrpc": "2.0",
+    "method": "eth_getTransactionByHash",
+    "params": [
+        "0x8aa739480d5b43c0eff4e2fbc13185ec4e0232a5f0f250441b083d947d8f18c1"
+    ],
+    "id": 0
+}'
+
+{
+    "jsonrpc": "2.0",
+    "id": 0,
+    "result": {
+        "type": "0x4",
+        "chainId": "0x38",
+        "nonce": "0x8",
+        "gas": "0x47a7e",
+        "maxFeePerGas": "0x2faf080",
+        "maxPriorityFeePerGas": "0x2faf080",
+        "to": "0x8f0b7e0dbf21d154bfc0f00e5d7b193a9a0e3d6a",
+        "value": "0x0",
+        "accessList": [],
+        "authorizationList": [
+            {
+                "chainId": "0x38",
+                "address": "0x63c0c19a282a1b52b07dd5a65b58948a07dae32b",
+                "nonce": "0x9",
+                "yParity": "0x1", // v拆分为yParity和chainId
+                "r": "0x5ec3c327c80f40a9dd5b8a4b9ce67ef1bb00088b55680f2f1b297a72aeb46f8c",
+                "s": "0x637f29e0b721a6e210233764f4583f0476e1acc662f04865712e3182c8e7809d"
+            }
+        ],
+        "input": "省略",
+        "r": "0x72d23a23ac89e95e87a4de96390f98a0f58a6bd7fbd31b6a18bb18ee3cb97313",
+        "s": "0x2321d4fc1d2472af83c1b2178cd794b59593e52691b6b925fc2ae174d980174",
+        "yParity": "0x1", // 这个是原来的v参数，拆分成了chainId和yParity参数，v参数下面还有保留是为了做兼容
+        "v": "0x1",
+        "hash": "0x8aa739480d5b43c0eff4e2fbc13185ec4e0232a5f0f250441b083d947d8f18c1",
+        "blockHash": "0xb1d8535c8662bd55c7bdfabd606bd232276e00d7d16de1bfdd7a6b507c3c785e",
+        "blockNumber": "0x46ac763",
+        "transactionIndex": "0x14",
+        "from": "0x8f0b7e0dbf21d154bfc0f00e5d7b193a9a0e3d6a",
+        "gasPrice": "0x2faf080"
+    }
+}
+```
+可以看到这个交易里直接包含了设置代理的信息
+
+# EIP4337相关交易 
+
+https://bscscan.com/address/0x4337084d9e255ff0702461cf8895ce9e3b5ff108
+
+参考这个合约，这个还是4337的entrypoint合约，目前还有在用的。不过很多都升级eip7702了，直接设置代理合约为entrypoint合约。
+
+# EIP7702 tokenpocket实现
+
+我们看TokenPocket对7702的实现，首先是授权事务：https://bscscan.com/tx/0x65217310cd30c2882018d3e33e272b6846936f9480670d97b8d9e0f79c50c8e4
+
+授权给了地址：https://bscscan.com/address/0xcc0c946EecF01A4Bc76Bc333Ea74CEb04756f17b
+
+这个的源码是对本仓库Simple7702Account.sol的实现
+
+```
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.28;
+
+import "../lib/account-abstraction/contracts/accounts/Simple7702Account.sol";
+
+contract TokenPocketSimple7702Account is Simple7702Account {
+
+    event ExecuteFailures(uint256 indexed index);
+
+    function executeBatchAndSkipFailures(Call[] calldata calls) virtual external {
+        _requireForExecute();
+
+        uint256 callsLength = calls.length;
+        for (uint256 i = 0; i < callsLength; i++) {
+            Call calldata call = calls[i];
+            bool success = Exec.call(call.target, call.value, call.data, gasleft());
+            if (!success) {
+                emit ExecuteFailures(i);
+            }
+        }
+    }
+}
+```
+只是增加了一个跳过失败的功能。这个合约使用的EntryPoint就是标准合约地址：0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108
+
+在没有EIP7702的时候，每个EOA账号都会部署一个合约钱包账号，也就是之前的SimpleAccount。在EIP7702之后，只需要全局部署一个Simple7702Account，为每个账户设置代理合约为这个合约即可。这两个合约都继承自BaseAccount。
+
+## 原始交易对象(js端)
+
+场地	类型	描述
+sender	地址	发起此操作的帐户
+nonce	uint256	使用序列号防止重放攻击
+factory?: string 用于部署账户合约的代码（如果尚未部署）
+factoryData?: BytesLike 用于部署账户合约的代码（如果尚未部署）
+callData	字节	账户合约执行所需数据
+callGasLimit	uint256	主执行调用的 Gas 限制
+verificationGasLimit	uint256	验证阶段的气体限值
+preVerificationGas	uint256	用户为预验证支付的燃气费
+maxFeePerGas	uint256	每单位燃气最高总费用（类似于 EIP-1559）
+maxPriorityFeePerGas	uint256	每笔加油费用最高优先费（给验票员的小费）
+paymaster	地址	支付方合同中关于赞助天然气的可选地址
+paymasterData	字节	支付主管的补充数据
+paymasterSignature?: BytesLike
+paymasterVerificationGasLimit	uint256	支付方验证的燃气限额
+paymasterPostOpGasLimit	uint256	支付方术后处理气体限额
+signature	字节	授权操作的签名
+
+和合约交互时，需要对上面结构做打包以节省gas，打包后结构如下：
+
+export interface PackedUserOperation {
+  sender: typ.address
+  nonce: typ.uint256
+  initCode: typ.bytes
+  callData: typ.bytes
+  accountGasLimits: typ.bytes32
+  preVerificationGas: typ.uint256
+  gasFees: typ.bytes32
+  paymasterAndData: typ.bytes
+  signature: typ.bytes
+}
+
+打包逻辑如下：
+- initCode = hexConcat([userOp.factory, userOp.factoryData ?? '0x'])
+- const accountGasLimits = packAccountGasLimits(userOp.verificationGasLimit, userOp.callGasLimit)
+- const gasFees = packAccountGasLimits(userOp.maxPriorityFeePerGas, userOp.maxFeePerGas)
+- paymasterAndData = packPaymasterData(
+      userOp.paymaster,
+      userOp.paymasterVerificationGasLimit!,
+      userOp.paymasterPostOpGasLimit!,
+      userOp.paymasterData,
+      userOp.paymasterSignature,
+      forSigning
+    )
+
+
+
+
+# 语法 bytes32 transient private currentUserOpHash
+
+evm方法执行时，每进入一个方法，memory和stack都会被创建新的，也就是说每一个栈帧的memory和stack不共享。
+
+在EntryPoint.sol中，这个语法是Solidity 0.8.13+引入的关键字
+
+- 表示该变量是"临时"的，不会持久化到区块链存储中
+- 只存在于交易执行期间，执行结束后数据消失
+- 不会占用存储插槽，不消耗Gas（与传统存储变量相比）
+- 类似于内存变量，但语法上声明为状态变量
+
+例如有一个A合约，调用B合约，此时B如果想获取A合约中的某个变量值，在内存中是不行的，因为子栈里不和上一层栈共用内存。在storage上成本又高，这个时候就可以用这个transient声明。
+
+这个整体功能是基于transient storage来实现的，这个storage是 evm哪个版本引入的。
+
+新增的字节码TSTORE和TLOAD是用来操作transient storage，他和storage是两片区域。
+
+transient：介于storage和memory之间。它像storage一样可以在函数调用之间持久存在（即使跨合约调用），但不像storage那样持久化到区块链状态中。交易开始时为空，交易结束时自动清除所有transient数据。
+
+Transient storage的概念源于EIP-1153（Transient storage opcodes），该提案于2018年6月15日首次发布。 作者是Alex Beregszaszi和Paweł Bylica，旨在引入TSTORE和TLOAD操作码，以提供一种不持久化的存储机制，类似于传统编程中的"scratch space"（临时空间）
+
+2023年，EIP-1153被纳入Ethereum的Dencun（也称Cancun-Deneb）硬分叉升级计划。 该升级于2024年3月13日正式上线主网。 Dencun升级的其他关键EIP包括EIP-4844（proto-danksharding），但EIP-1153专注于存储优化。
+
+Solidity支持：Solidity编译器从版本0.8.24开始正式支持transient关键字和相关操作码。该版本于2024年1月26日发布。 后续版本如0.8.28（2024年10月）进一步完善了支持。
+
+实际影响：自2024年起，transient storage被广泛用于优化合约，如在DeFi、账户抽象和Layer2解决方案中。研究显示，它能显著降低gas费用，尤其在复杂交易中。
+
+# 构造方法执行时
+
+构造方法执行时，当前合约地址的代码长度为0，只有最后返回的时候才写入代码。
+
+# Initializable.sol 的分析
+
+```
+modifier initializer() {
+    // solhint-disable-next-line var-name-mixedcase
+    InitializableStorage storage $ = _getInitializableStorage();
+
+    // Cache values to avoid duplicated sloads
+    bool isTopLevelCall = !$._initializing;
+    uint64 initialized = $._initialized;
+
+    // Allowed calls:
+    // - initialSetup: the contract is not in the initializing state and no previous version was
+    //                 initialized
+    // - construction: the contract is initialized at version 1 (no reininitialization) and the
+    //                 current contract is just being deployed
+    bool initialSetup = initialized == 0 && isTopLevelCall;
+    bool construction = initialized == 1 && address(this).code.length == 0; // 如果代码长度为0，表示在构造方法执行中，加上initialized == 1是为了判断在构造方法执行时存在重入，这个也是允许的。但非构造方法执行时就禁止重入(其实也不是允许重入，而是允许执行多个initializer标记的方法)
+    // 举个例子，在构造方法执行时，先执行了A，A里面执行了B，这两个方法都标记为了initializer，此时在执行A时，isTopLevelCall为true，construction为false。
+    // 进入下面逻辑，_initialized设置为1，_initializing为true。然后进入A方法体调用，A方法里调用了B方法，又进入此修饰符，isTopLevelCall为false，construction为true，可以正常继续执行。
+    // 或者先调方法A，再调方法B，不是嵌套调用，此时construction为true也能生效。
+    // 也就是说允许构造方法执行过程中的多次初始化调用，且多次调用要求initialized只能为1，大于1表示合约已经构造好了，不能再次调用(用于可升级合约的再次初始化)。
+    // 另外如果合约的初始化没有在构造过程中执行，那么也是有机会再次执行一次初始化方法的，但是此时要求只能有一个初始化方法，不允许嵌套或者多次调用，此时生效的是initialSetup。要求initialized为0且是顶级调用。非顶级调用此时都会变成initialized为1。
+    // 所以这个使用场景只有两个：
+    // 1. 构造方法时执行的各种初始化方法
+    // 2. 构造方法为空，不执行任何初始化方法(一般CREATE2)，合约部署后调用一次初始化方法
+
+    if (!initialSetup && !construction) {
+        revert InvalidInitialization();
+    }
+    $._initialized = 1;
+    if (isTopLevelCall) {
+        $._initializing = true;
+    }
+    _;
+    if (isTopLevelCall) {
+        $._initializing = false;
+        emit Initialized(1);
+    }
+}
+```
+同时里面还有一个reinitializer修饰符
+```
+modifier reinitializer(uint64 version) { // 该方法用于标记可重新执行初始化的方法
+    // solhint-disable-next-line var-name-mixedcase
+    InitializableStorage storage $ = _getInitializableStorage();
+
+    if ($._initializing || $._initialized >= version) { // 版本只能升级
+        revert InvalidInitialization();
+    }
+    $._initialized = version;
+    $._initializing = true;
+    _;
+    $._initializing = false;
+    emit Initialized(version);
+}
+```
+## 核心设计理念
+
+Initializable合约解决了可升级合约初始化问题：传统合约使用构造函数初始化，但可升级合约（通过代理模式）无法使用构造函数。Initializable提供了在代理模式下安全初始化的机制
+
+## 使用场景
+
+1. 实现合约部署
+SimpleAccount.sol中使用：
+```
+constructor(IEntryPoint anEntryPoint) {
+    _entryPoint = anEntryPoint;
+    _disableInitializers();
+    // 构造函数中设置不可变变量。关键：调用 _disableInitializers() 后锁定实现合约，防止直接调用实现合约，要调用只能通过delegatecall来实现
+}
+```
+2. 代理合约创建
+代理合约通过delegatecall调用实现合约，但此时实现合约已被锁定。
+
+3. 初始化调用
+```
+function initialize(address anOwner) public virtual initializer {
+    _initialize(anOwner);
+}
+```
+
+reinitializer modifier 增加了版本控制，允许分阶段升级：典型使用场景：合约升级时添加新功能。假设我们有一个简单的代币合约，随着业务发展需要添加新的功能模块：
+```
+contract MyTokenV1 is ERC20Upgradeable, Initializable {
+    function initialize(string memory name, string memory symbol) 
+        public initializer 
+    {
+        __ERC20_init(name, symbol);
+    }
+}
+```
+V2 版本的合约（添加了奖励功能）
+```
+contract MyTokenV2 is MyTokenV1, ERC20PermitUpgradeable {
+    uint256 public rewardRate;  // 新增的奖励率变量
+    
+    // V2版本的初始化函数
+    function initializeV2(uint256 _rewardRate) 
+        public reinitializer(2)  // 指定版本2
+    {
+        __ERC20Permit_init("MyToken");
+        rewardRate = _rewardRate;
+    }
+    
+    // 新增的奖励功能
+    function claimReward() external {
+        // 奖励逻辑
+    }
+}
+```
+工作流程
+V1部署和初始化： 部署代理合约 -> 调用 initialize("MyToken", "MTK")   // _initialized = 1
+
+升级到V2：通过代理调用 upgradeTo(MyTokenV2地址)
+
+V2初始化：调用 initializeV2(100)    // 检查：_initialized = 1 < 2，允许执行   // 执行后：_initialized = 2
+
+为什么需要 reinitializer？
+- 版本控制：确保初始化按正确顺序执行
+- 防止跳跃：不能从V1直接跳到V3，必须按顺序升级
+- 避免重复初始化：同一版本不能初始化多次
+- 支持渐进式部署：允许分阶段添加功能
+
+
+# 关于SimpleAccountFactory和SimpleAccount的部署
+
+首先SimpleAccountFactory使用确定性部署，部署地址为：https://etherscan.io/address/0x13e9ed32155810fdbd067d4522c492d6f68e5944
+
+他的部署事务为：https://etherscan.io/tx/0x9d6eda1cf3fc37b7e0c0ec258f2f9c51454f179b6c1b12a3204470fd71492144
+
+可以看到这个合约构造过程中创建了一个SimpleAccount合约：
+```
+contract SimpleAccountFactory {
+    SimpleAccount public immutable accountImplementation;
+    ISenderCreator public immutable senderCreator;
+
+    error NotSenderCreator(address msgSender, address entity, address senderCreator);
+
+    constructor(IEntryPoint _entryPoint) {
+        accountImplementation = new SimpleAccount(_entryPoint); // 这个工厂部署后，accountImplementation就有了
+        // 注意此时SimpleAccout的字节码中已经有entryPoint了，因为immutable _entryPoint声明，令字节码中的_entryPoint变量直接就是地址了
+        // 所以这里的accountImplementation字节码中已经包含了entryPoint地址
+        senderCreator = _entryPoint.senderCreator();
+    }
+}
+```
+他的实现是这样的，构造tx中，传入的数据包含SimpleAccountFactory的字节码和SimpleAccount的字节码，构造函数执行过程中，先执行Factory的deploy字节码，过程中调用create字节码执行构建，传入deploy字节码，开始执行这段字节码，最后返回部署后字节码以及部署地址。
+
+create指令创建的合约地址是创建者地址加上nonce的keccak256。
+
+创建好的合约地址是：https://etherscan.io/address/0x28426d752372d68d34340bd94390950dce3c9ec3#code
+
+在合约0x13e9ed32155810fdbd067d4522c492d6f68e5944的构造函数中创建了新合约，此时新合约的地址是通过 keccak256(rlp(创建者地址,nonce))[12:] 计算的。创建者地址为调用合约创建指令的合约地址，也就是0x13e9ed32155810fdbd067d4522c492d6f68e5944，nonce是该合约创建了几个合约，如果创建地址是合约，索引从1开始。如果是eoa，则直接取sender的nonce。
+
+所以这里的合约地址计算是： keccak256(rlp(0x13e9ed32155810fdbd067d4522c492d6f68e5944,1))[12:]，得到的结果也是对的
+
+其实还有一种构建方式，可以直接用create2：
+```
+ret = SimpleAccount(payable(new ERC1967Proxy{salt : bytes32(salt)}(
+        address(accountImplementation),
+        abi.encodeCall(SimpleAccount.initialize, (owner))
+    )));
+```
+这里创建ERC1967Proxy合约是使用了确定性部署，指定了salt。
+
+在创建SimpleAccountFactory的tx中，数据为：
+```
+0x000000000000000000000000000000000000000000000000000000000000000060c0806040523461010d57602081612433803803809161001f8285610138565b83398101031261010d57516001600160a01b0381169081900361010d57604051611a5a808201906001600160401b038211838310176101245760209183916109d983398481520301905ff08015610119576080526040516213997160e71b815290602090829060049082905afa908115610119575f916100d3575b5060a05260405161087d908161015c823960805181818160e60152818161037d01526104df015260a05181818161015201526102b20152f35b90506020813d602011610111575b816100ee60209383610138565b8101031261010d57516001600160a01b038116810361010d575f61009a565b5f80fd5b3d91506100e1565b6040513d5f823e3d90fd5b634e487b7160e01b5f52604160045260245ffd5b601f909101601f19168101906001600160401b038211908210176101245760405256fe6080806040526004361015610012575f80fd5b5f3560e01c90816309ccb8801461010a5750806311464fbe1461009c5780635fbfb9cf1461008357638cb84e1814610048575f80fd5b3461007f57602061006161005b36610176565b9061044b565b73ffffffffffffffffffffffffffffffffffffffff60405191168152f35b5f80fd5b3461007f57602061006161009636610176565b9061029b565b3461007f575f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261007f57602060405173ffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000168152f35b3461007f575f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261007f5760209073ffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000168152f35b7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc604091011261007f5760043573ffffffffffffffffffffffffffffffffffffffff8116810361007f579060243590565b90601f7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0910116810190811067ffffffffffffffff82111761020857604052565b7f4e487b71000000000000000000000000000000000000000000000000000000005f52604160045260245ffd5b90601f602060609473ffffffffffffffffffffffffffffffffffffffff7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0941685526040828601528051918291826040880152018686015e5f8582860101520116010190565b73ffffffffffffffffffffffffffffffffffffffff7f00000000000000000000000000000000000000000000000000000000000000001633036103ed576102e2828261044b565b803b6103d1575073ffffffffffffffffffffffffffffffffffffffff604051917fc4d66de80000000000000000000000000000000000000000000000000000000060208401521660248201526024815261033d6044826101c7565b604051906102a88083019183831067ffffffffffffffff8411176102085783926103a3926105a0853973ffffffffffffffffffffffffffffffffffffffff7f00000000000000000000000000000000000000000000000000000000000000001690610235565b03905ff580156103c65773ffffffffffffffffffffffffffffffffffffffff1690565b6040513d5f823e3d90fd5b73ffffffffffffffffffffffffffffffffffffffff1692915050565b60646040517f08c379a000000000000000000000000000000000000000000000000000000000815260206004820152602060248201527f6f6e6c792063616c6c61626c652066726f6d2053656e64657243726561746f726044820152fd5b600b73ffffffffffffffffffffffffffffffffffffffff926055926102a8906105806040519261047e60208201856101c7565b80845260208401906105a0823987604051937fc4d66de8000000000000000000000000000000000000000000000000000000006020860152166024840152602483526104cb6044846101c7565b60206040519361053185610505848201938d7f00000000000000000000000000000000000000000000000000000000000000001685610235565b037fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe081018752866101c7565b60405194859383850197518091895e840190838201905f8252519283915e01015f8152037fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe081018352826101c7565b5190209060405191604083015260208201523081520160ff815320169056fe60806040526102a88038038061001481610168565b92833981016040828203126101645781516001600160a01b03811692909190838303610164576020810151906001600160401b03821161016457019281601f8501121561016457835161006e610069826101a1565b610168565b9481865260208601936020838301011161016457815f926020809301865e86010152823b15610152577f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc80546001600160a01b031916821790557fbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b5f80a282511561013a575f8091610122945190845af43d15610132573d91610113610069846101a1565b9283523d5f602085013e6101bc565b505b604051608d908161021b8239f35b6060916101bc565b50505034156101245763b398979f60e01b5f5260045ffd5b634c9c8ce360e01b5f5260045260245ffd5b5f80fd5b6040519190601f01601f191682016001600160401b0381118382101761018d57604052565b634e487b7160e01b5f52604160045260245ffd5b6001600160401b03811161018d57601f01601f191660200190565b906101e057508051156101d157805190602001fd5b63d6bda27560e01b5f5260045ffd5b81511580610211575b6101f1575090565b639996b31560e01b5f9081526001600160a01b0391909116600452602490fd5b50803b156101e956fe60806040525f8073ffffffffffffffffffffffffffffffffffffffff7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc5416368280378136915af43d5f803e156053573d5ff35b3d5ffdfea264697066735822122012ef914fc5c0fe0eff95047a7f10780a737a1ca4f30269b985bcf38a18e4d23464736f6c634300081c0033a264697066735822122066c9a94ba9d56842fb888dc2cf77cab726a70ab7553a9d08125d4ea7c35a9fd064736f6c634300081c003360c03461014757601f611a5a38819003918201601f19168301916001600160401b0383118484101761014b5780849260209460405283398101031261014757516001600160a01b0381168103610147573060805260a0525f516020611a3a5f395f51905f525460ff8160401c16610138576002600160401b03196001600160401b038216016100e2575b6040516118da908161016082396080518181816108c401526109b8015260a0518181816101f0015281816103a7015281816105960152818161078601528181610cf501528181610dca0152818161102601526115130152f35b6001600160401b0319166001600160401b039081175f516020611a3a5f395f51905f52556040519081527fc7f505b2f371ae2175ee4913f4499e1f2633a7b5936321eed1cdaeb6115181d290602090a15f610089565b63f92ee8a960e01b5f5260045ffd5b5f80fd5b634e487b7160e01b5f52604160045260245ffdfe608080604052600436101561001c575b50361561001a575f80fd5b005b5f905f3560e01c90816301ffc9a71461117157508063150b7a02146110e457806319822f7c14610f9e57806334fcd5be14610e4e5780634a58db1914610d895780634d44560d14610c845780634f1ef2861461093c57806352d1902d1461087e5780638da5cb5b1461082d578063ad3cb1cc146107aa578063b0d691fe1461073b578063b61d27f6146106a1578063bc197c81146105cf578063c399ec881461051d578063c4d66de81461026d578063d087d288146101715763f23a6e610361000f573461016e5760a07ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e5761011661125e565b5061011f611281565b5060843567ffffffffffffffff811161016c576101409036906004016112a4565b505060206040517ff23a6e61000000000000000000000000000000000000000000000000000000008152f35b505b80fd5b503461016e57807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e57604051907f35567e1a00000000000000000000000000000000000000000000000000000000825230600483015280602483015260208260448173ffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000165afa908115610261579061022a575b602090604051908152f35b506020813d602011610259575b8161024460209383611303565b81010312610255576020905161021f565b5f80fd5b3d9150610237565b604051903d90823e3d90fd5b503461016e5760207ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e576102a561125e565b7ff0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00549060ff8260401c16159167ffffffffffffffff811680159081610515575b600114908161050b575b159081610502575b506104da5790818360017fffffffffffffffffffffffffffffffffffffffffffffffff000000000000000073ffffffffffffffffffffffffffffffffffffffff9516177ff0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a0055610485575b501690817fffffffffffffffffffffffff00000000000000000000000000000000000000008454161783556040519173ffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000167f47e55c76e7a6f1fd8996a1da8008c1ea29699cca35e7bcd057f2dec313b6e5de8580a36103f3575080f35b60207fc7f505b2f371ae2175ee4913f4499e1f2633a7b5936321eed1cdaeb6115181d2917fffffffffffffffffffffffffffffffffffffffffffffff00ffffffffffffffff7ff0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a0054167ff0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a005560018152a180f35b7fffffffffffffffffffffffffffffffffffffffffffffff0000000000000000001668010000000000000001177ff0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00555f610361565b6004847ff92ee8a9000000000000000000000000000000000000000000000000000000008152fd5b9050155f6102f7565b303b1591506102ef565b8491506102e5565b503461016e57807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e57604051907f70a0823100000000000000000000000000000000000000000000000000000000825230600483015260208260248173ffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000165afa908115610261579061022a57602090604051908152f35b503461016e5760a07ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e5761060761125e565b50610610611281565b5060443567ffffffffffffffff811161016c576106319036906004016112d2565b505060643567ffffffffffffffff811161016c576106539036906004016112d2565b505060843567ffffffffffffffff811161016c576106759036906004016112a4565b505060206040517fbc197c81000000000000000000000000000000000000000000000000000000008152f35b503461016e5760607ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e57806106da61125e565b60443567ffffffffffffffff81116107375782916106ff6107129236906004016112a4565b92906107096114fc565b5a9336916113ab565b916020835193019160243591f1156107275780f35b61072f6115c1565b602081519101fd5b5050fd5b503461016e57807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e57602060405173ffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000168152f35b503461016e57807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e57506108296040516107eb604082611303565b600581527f352e302e3000000000000000000000000000000000000000000000000000000060208201526040519182916020835260208301906113e1565b0390f35b503461016e57807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e5773ffffffffffffffffffffffffffffffffffffffff6020915416604051908152f35b503461016e57807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e5773ffffffffffffffffffffffffffffffffffffffff7f00000000000000000000000000000000000000000000000000000000000000001630036109145760206040517f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc8152f35b807fe07c8dba0000000000000000000000000000000000000000000000000000000060049252fd5b5060407ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e5761096f61125e565b9060243567ffffffffffffffff811161016c573660238201121561016c576109a19036906024816004013591016113ab565b73ffffffffffffffffffffffffffffffffffffffff7f000000000000000000000000000000000000000000000000000000000000000016803014908115610c42575b50610c1a576109f06115db565b73ffffffffffffffffffffffffffffffffffffffff831690604051937f52d1902d000000000000000000000000000000000000000000000000000000008552602085600481865afa80958596610be2575b50610a7257602484847f4c9c8ce3000000000000000000000000000000000000000000000000000000008252600452fd5b9091847f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc8103610bb75750813b15610b8c57807fffffffffffffffffffffffff00000000000000000000000000000000000000007f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc5416177f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc557fbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b8480a28151839015610b595780836020610b5595519101845af4610b4f6114cd565b9161180b565b5080f35b50505034610b645780f35b807fb398979f0000000000000000000000000000000000000000000000000000000060049252fd5b7f4c9c8ce3000000000000000000000000000000000000000000000000000000008452600452602483fd5b7faa1d49a4000000000000000000000000000000000000000000000000000000008552600452602484fd5b9095506020813d602011610c12575b81610bfe60209383611303565b81010312610c0e5751945f610a41565b8480fd5b3d9150610bf1565b6004827fe07c8dba000000000000000000000000000000000000000000000000000000008152fd5b905073ffffffffffffffffffffffffffffffffffffffff7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc541614155f6109e3565b503461016e5760407ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261016e578060043573ffffffffffffffffffffffffffffffffffffffff8116809103610d8657610cde6115db565b73ffffffffffffffffffffffffffffffffffffffff7f00000000000000000000000000000000000000000000000000000000000000001690813b156107375782916044839260405194859384927f205c2878000000000000000000000000000000000000000000000000000000008452600484015260243560248401525af18015610d7b57610d6a5750f35b81610d7491611303565b61016e5780f35b6040513d84823e3d90fd5b50fd5b505f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc3601126102555773ffffffffffffffffffffffffffffffffffffffff7f000000000000000000000000000000000000000000000000000000000000000016803b15610255575f602491604051928380927fb760faf900000000000000000000000000000000000000000000000000000000825230600483015234905af18015610e4357610e37575080f35b61001a91505f90611303565b6040513d5f823e3d90fd5b346102555760207ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc3601126102555760043567ffffffffffffffff811161025557610e9d9036906004016112d2565b610ea56114fc565b5f7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa183360301905b8281101561001a578060051b8401358281121561025557840180359073ffffffffffffffffffffffffffffffffffffffff82168203610255575f9181610f25610f1a604086950183611424565b91905a9236916113ab565b926020808551950193013591f115610f3f57600101610ecd565b60018303610f4f5761072f6115c1565b610f576115c1565b90610f9a6040519283927f5a15467500000000000000000000000000000000000000000000000000000000845260048401526040602484015260448301906113e1565b0390fd5b346102555760607ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc3601126102555760043567ffffffffffffffff8111610255576101207ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc82360301126102555760443573ffffffffffffffffffffffffffffffffffffffff7f00000000000000000000000000000000000000000000000000000000000000001633036110865761105e60209260243590600401611475565b908061106e575b50604051908152f35b5f80808093335af15061107f6114cd565b5082611065565b60646040517f08c379a000000000000000000000000000000000000000000000000000000000815260206004820152601c60248201527f6163636f756e743a206e6f742066726f6d20456e747279506f696e74000000006044820152fd5b346102555760807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc3601126102555761111b61125e565b50611124611281565b5060643567ffffffffffffffff8111610255576111459036906004016112a4565b505060206040517f150b7a02000000000000000000000000000000000000000000000000000000008152f35b346102555760207ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc36011261025557600435907fffffffff00000000000000000000000000000000000000000000000000000000821680920361025557817f150b7a020000000000000000000000000000000000000000000000000000000060209314908115611234575b811561120a575b5015158152f35b7f01ffc9a70000000000000000000000000000000000000000000000000000000091501483611203565b7f4e2312e000000000000000000000000000000000000000000000000000000000811491506111fc565b6004359073ffffffffffffffffffffffffffffffffffffffff8216820361025557565b6024359073ffffffffffffffffffffffffffffffffffffffff8216820361025557565b9181601f840112156102555782359167ffffffffffffffff8311610255576020838186019501011161025557565b9181601f840112156102555782359167ffffffffffffffff8311610255576020808501948460051b01011161025557565b90601f7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0910116810190811067ffffffffffffffff82111761134457604052565b7f4e487b71000000000000000000000000000000000000000000000000000000005f52604160045260245ffd5b67ffffffffffffffff811161134457601f017fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe01660200190565b9291926113b782611371565b916113c56040519384611303565b829481845281830111610255578281602093845f960137010152565b907fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0601f602080948051918291828752018686015e5f8582860101520116010190565b9035907fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe181360301821215610255570180359067ffffffffffffffff82116102555760200191813603831361025557565b906114be6114b573ffffffffffffffffffffffffffffffffffffffff926114af6114a8855f541696610100810190611424565b36916113ab565b9061166a565b909291926116a4565b16036114c8575f90565b600190565b3d156114f7573d906114de82611371565b916114ec6040519384611303565b82523d5f602084013e565b606090565b73ffffffffffffffffffffffffffffffffffffffff7f000000000000000000000000000000000000000000000000000000000000000016331480156115a1575b1561154357565b60646040517f08c379a000000000000000000000000000000000000000000000000000000000815260206004820152602060248201527f6163636f756e743a206e6f74204f776e6572206f7220456e747279506f696e746044820152fd5b5073ffffffffffffffffffffffffffffffffffffffff5f5416331461153c565b3d604051906020818301016040528082525f602083013e90565b73ffffffffffffffffffffffffffffffffffffffff5f541633148015611661575b1561160357565b60646040517f08c379a000000000000000000000000000000000000000000000000000000000815260206004820152600a60248201527f6f6e6c79206f776e6572000000000000000000000000000000000000000000006044820152fd5b503033146115fc565b815191906041830361169a576116939250602082015190606060408401519301515f1a9061177c565b9192909190565b50505f9160029190565b600481101561174f57806116b6575050565b600181036116e6577ff645eedf000000000000000000000000000000000000000000000000000000005f5260045ffd5b6002810361171a57507ffce698f7000000000000000000000000000000000000000000000000000000005f5260045260245ffd5b6003146117245750565b7fd78bce0c000000000000000000000000000000000000000000000000000000005f5260045260245ffd5b7f4e487b71000000000000000000000000000000000000000000000000000000005f52602160045260245ffd5b91907f7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a08411611800579160209360809260ff5f9560405194855216868401526040830152606082015282805260015afa15610e43575f5173ffffffffffffffffffffffffffffffffffffffff8116156117f657905f905f90565b505f906001905f90565b5050505f9160039190565b90611848575080511561182057805190602001fd5b7fd6bda275000000000000000000000000000000000000000000000000000000005f5260045ffd5b8151158061189b575b611859575090565b73ffffffffffffffffffffffffffffffffffffffff907f9996b315000000000000000000000000000000000000000000000000000000005f521660045260245ffd5b50803b1561185156fea2646970667358221220d37aff8d76de5b79d9a6144dc38b8c5efe3e2f3cf6c07850979839cabc14388d64736f6c634300081c0033f0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a000000000000000000000000004337084d9e255ff0702461cf8895ce9e3b5ff108
+```
+其中第一个32字节为salt，后面为SimpleAccountFactory的部署字节码，根据SimpleAccountFactory的构建函数，可以知道这里有一个构建参数，在整个字节码的最后，这个是solidity标准，最后一个32字节000000000000000000000000004337084d9e255ff0702461cf8895ce9e3b5ff108，是entrypoint的地址：0x4337084d9e255ff0702461cf8895ce9e3b5ff108。
+
+在 2_deploy_SimpleAccountFactory.ts 中，部署逻辑为：
+```
+const entrypoint = await hre.deployments.get('EntryPoint')
+await hre.deployments.deploy(
+'SimpleAccountFactory', {
+    from,
+    args: [entrypoint.address],
+    gasLimit: 6e6,
+    log: true,
+    deterministicDeployment: true
+})
+```
+使用确定性部署，传入参数为entrypoint.address。这个会被框架处理，为原来SimpleAccountFactory的字节码新增一段内容，就是这个参数。
+
+在实际运行时，部署字节码会使用CODESIZE，CODECOPY等功能，把字节码放到内存中，然后再从内存中取最后一个字节作为参数执行。
+```
+	"  5750a9> MSTORE 40, c0",
+	"  57509d> CALLVALUE: 0",
+	"  575098> JUMPI 10d, 0",
+	"  575082> CODESIZE: 2453",
+	"  575080> SUB 2453, 2433: 20", // 截取最后一个参数
+	"  575059> ADD 20, 1f: 3f",
+	"  575053> NOT 1f: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0",
+	"  575050> AND ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0, 3f: 20",
+	"  57504a> ADD c0, 20: e0",
+	"  57503b> SHL 40, 1: 10000000000000000",
+	"  575038> SUB 10000000000000000, 1: ffffffffffffffff",
+	"  575032> GT e0, ffffffffffffffff: 0",
+	"  575029> LT e0, c0: 0",
+	"  575026> OR 0, 0: 0",
+	"  575020> JUMPI 124, 0",
+	"  575013> MSTORE 40, e0",
+	"  575004> CODECOPY c0, 2433, 20", // 加载最后一个32字节，也就是参数到内存
+	"  574fef> ADD c0, 20: e0",
+	"  574fec> SUB e0, c0: 20",
+	"  574fe9> SLT 20, 20: 0",
+	"  574fe3> JUMPI 10d, 0",
+	"  574fd9> MLOAD c0: 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+	"  574fcd> SHL a0, 1: 10000000000000000000000000000000000000000",
+	"  574fca> SUB 10000000000000000000000000000000000000000, 1: ffffffffffffffffffffffffffffffffffffffff",
+	"  574fc4> AND 4337084d9e255ff0702461cf8895ce9e3b5ff108, ffffffffffffffffffffffffffffffffffffffff: 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+	"  574fb8> SUB 4337084d9e255ff0702461cf8895ce9e3b5ff108, 4337084d9e255ff0702461cf8895ce9e3b5ff108: 0",
+	"  574fb2> JUMPI 10d, 0",
+	"  574fa5> MLOAD 40: e0",
+	"  574f99> ADD e0, 1a5a: 1b3a",
+	"  574f8a> SHL 40, 1: 10000000000000000",
+	"  574f87> SUB 10000000000000000, 1: ffffffffffffffff",
+	"  574f81> GT 1b3a, ffffffffffffffff: 0",
+	"  574f78> LT 1b3a, e0: 0",
+	"  574f75> OR 0, 0: 0",
+	"  574f6f> JUMPI 124, 0",
+	"  574f53> CODECOPY e0, 9d9, 1a5a", // 这里代码并不是copy了全部，只copy到最后一个参数前
+	"  5749fc> MSTORE 1b3a, 4337084d9e255ff0702461cf8895ce9e3b5ff108", // 但是因为SimpleAccount需要entryPoint参数，这里又直接丢到内存里了，拼在字节码后面
+	"  5749f5> SUB 1b3a, e0: 1a5a",
+	"  5749f2> ADD 1a5a, 20: 1a7a",
+	"  5749ea> CREATE 0, // 创建SimpleAccount合约
+```
+对应代码如下：
+```
+    constructor(IEntryPoint _entryPoint) {
+        accountImplementation = new SimpleAccount(_entryPoint); // 这个工厂部署后，accountImplementation就有了
+        // 注意此时SimpleAccout的字节码中已经有entryPoint了，因为immutable _entryPoint声明，令字节码中的_entryPoint变量直接就是地址了
+        // 所以这里的accountImplementation字节码中已经包含了entryPoint地址
+        senderCreator = _entryPoint.senderCreator();
+    }
+```
+下面是 new SimpleAccount(_entryPoint)的字节码：
+```
+"    557012> CALLVALUE: 0",
+"    55700d> JUMPI 147, 0",
+"    556ffd> CODESIZE: 1a7a",
+"    556ff5> SUB 1a7a, 1a5a: 20",
+"    556fec> ADD 20, 1f: 3f",
+"    556fe6> NOT 1f: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0",
+"    556fe3> AND ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0, 3f: 20",
+"    556fdd> ADD c0, 20: e0",
+"    556fce> SHL 40, 1: 10000000000000000",
+"    556fcb> SUB 10000000000000000, 1: ffffffffffffffff",
+"    556fc5> GT e0, ffffffffffffffff: 0",
+"    556fbc> LT e0, c0: 0",
+"    556fb9> OR 0, 0: 0",
+"    556fb3> JUMPI 14b, 0",
+"    556f97> MSTORE 40, e0",
+"    556f88> CODECOPY c0, 1a5a, 20",
+"    556f73> ADD c0, 20: e0",
+"    556f70> SUB e0, c0: 20",
+"    556f6d> SLT 20, 20: 0",
+"    556f67> JUMPI 147, 0",
+"    556f5d> MLOAD c0: 4337084d9e255ff0702461cf8895ce9e3b5ff108", // 依然是取最后的参数
+"    556f51> SHL a0, 1: 10000000000000000000000000000000000000000",
+"    556f4e> SUB 10000000000000000000000000000000000000000, 1: ffffffffffffffffffffffffffffffffffffffff",
+"    556f48> AND 4337084d9e255ff0702461cf8895ce9e3b5ff108, ffffffffffffffffffffffffffffffffffffffff: 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    556f42> SUB 4337084d9e255ff0702461cf8895ce9e3b5ff108, 4337084d9e255ff0702461cf8895ce9e3b5ff108: 0",
+"    556f3c> JUMPI 147, 0",
+"    556f32> ADDRESS: 28426d752372d68d34340bd94390950dce3c9ec3",
+"    556f2d> MSTORE 80, 28426d752372d68d34340bd94390950dce3c9ec3",
+"    556f27> MSTORE a0, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    556f22> MLOAD 0: 0",
+"    556f17> CODECOPY 0, 1a3a, 20",
+"    556f0f> MLOAD 0: f0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00",
+"    556f07> MSTORE 0, 0",
+"    556f04> SLOAD f0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00: 0",
+"    5566c7> SHR 40, 0: 0",
+"    5566c4> AND 0, ff: 0",
+"    5566be> JUMPI 138, 0",
+"    5566ab> SHL 40, 1: 10000000000000000",
+"    5566a8> SUB 10000000000000000, 2: fffffffffffffffe",
+"    5566a5> NOT fffffffffffffffe: ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000001",
+"    556699> SHL 40, 1: 10000000000000000",
+"    556696> SUB 10000000000000000, 1: ffffffffffffffff",
+"    556690> AND 0, ffffffffffffffff: 0",
+"    55668d> ADD 0, ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000001: ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000001",
+"    556687> JUMPI e2, ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000001",
+"    556673> SHL 40, 1: 10000000000000000",
+"    556670> SUB 10000000000000000, 1: ffffffffffffffff",
+"    55666d> NOT ffffffffffffffff: ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000",
+"    55666a> AND ffffffffffffffffffffffffffffffffffffffffffffffff0000000000000000, 0: 0",
+"    55665e> SHL 40, 1: 10000000000000000",
+"    55665b> SUB 10000000000000000, 1: ffffffffffffffff",
+"    556652> OR ffffffffffffffff, 0: ffffffffffffffff",
+"    55664d> MLOAD 0: 0",
+"    556642> CODECOPY 0, 1a3a, 20",
+"    55663a> MLOAD 0: f0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00",
+"    556632> MSTORE 0, 0",
+"    55662f> SSTORE f0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00, ffffffffffffffff",
+"    55180c> MLOAD 40: e0",
+"    551803> MSTORE e0, ffffffffffffffff",
+"    5517f1> LOG1 0x000000000000000000000000000000000000000000000000ffffffffffffffff, c7f505b2f371ae2175ee4913f4499e1f2633a7b5936321eed1cdaeb6115181d2",
+"    5513f2> MLOAD 40: e0",
+"    5513e0> CODECOPY e0, 160, 18da",
+"    550ee1> MLOAD 80: 28426d752372d68d34340bd94390950dce3c9ec3",
+"    550ed2> ADD 8c4, e0: 9a4",
+"    550ecf> MSTORE 9a4, 28426d752372d68d34340bd94390950dce3c9ec3",
+"    550ec9> ADD 9b8, e0: a98",
+"    550ec6> MSTORE a98, 28426d752372d68d34340bd94390950dce3c9ec3",
+"    550ec0> MLOAD a0: 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550eb1> ADD 1f0, e0: 2d0",
+"    550eae> MSTORE 2d0, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550ea2> ADD 3a7, e0: 487",
+"    550e9f> MSTORE 487, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550e93> ADD 596, e0: 676",
+"    550e90> MSTORE 676, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550e84> ADD 786, e0: 866",
+"    550e81> MSTORE 866, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550e75> ADD cf5, e0: dd5",
+"    550e72> MSTORE dd5, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550e66> ADD dca, e0: eaa",
+"    550e63> MSTORE eaa, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550e57> ADD 1026, e0: 1106",
+"    550e54> MSTORE 1106, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550e4e> ADD 1513, e0: 15f3",
+"    550e4b> MSTORE 15f3, 4337084d9e255ff0702461cf8895ce9e3b5ff108",
+"    550e48> RETURN 
+```
+对应代码如下：
+```
+constructor(IEntryPoint anEntryPoint) {
+    _entryPoint = anEntryPoint;
+    _disableInitializers();
+}
+```
+这里有一个很关键的点要研究，对于 IEntryPoint private immutable _entryPoint; 这种声明，之前了解到是不占用storage的，也就是说直接写入到代码中了，类似与其他语言常量。那么其实现原理是什么呢？我们从上面字节吗执行可以看到，有很多地方执行了MSTORE 15f3, 4337084d9e255ff0702461cf8895ce9e3b5ff108，也就是说先把原来字节码加载到内存中，然后使用字节码把内存位置修改为构建参数值，这样就完成了字节码中直接是常量的效果。另外发现，这里还有一个地址被经常这么处理，也就是当前合约地址：28426d752372d68d34340bd94390950dce3c9ec3 。这个值也有修改到字节码里的行为，那这个是干什么用的呢？
+
+如果是修改到字节码中，则要注意一个情况，当这个合约被当做代理实现合约时，执行时如果遇到这个逻辑，如果是用address(this)，动态执行时取到的是实际合约，但这里写死到字节码里可能会判别为代理合约。
+
+同时在原始字节码中，这个被填充的位置是被全0占用的，可以认为全0是占位符。
+
+对于上面的当前合约地址，我们找下部署好的 0x28426d752372d68d34340bd94390950dce3c9ec3 合约，看下他的字节码。https://app.dedaub.com/decompile?md5=3844edd59cf532af8866774d295a0e2f
+
+
+最后发现是：
+```
+abstract contract UUPSUpgradeable is IERC1822Proxiable {
+    /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
+    address private immutable __self = address(this); // 这个变量
+```
+
+# RLP编码补充
+
+RLP（Recursive Length Prefix）编码是以太坊用于序列化数据的标准格式（EIP-778定义），它对整数（包括数字0）的编码规则非常明确。
+
+RLP对整数的编码规则（针对非负整数）
+
+如果整数值为0：编码为单个字节 0x80。
+为什么是0x80？规则中，空字节序列（empty bytes）编码为0x80，而整数0被特殊对待，等同于空序列的编码。
+
+如果整数在1 到 127之间（单字节能表示，且最高位不为1）：直接编码为该字节值本身（例如，1 → 0x01，127 → 0x7f）。
+如果整数在128 到 255：前缀字节 0x81（表示长度1），后跟该字节值（例如，128 → 0x8180）。
+更大整数：如果值 > 55字节长度，则用前缀0xb8 + 长度字节 + 值字节；否则0x80 + 长度 + 值字节（长度不包括前缀）。
+
+# 字节码补充
+
+CODESIZE和CODECOPY字节码：这个表示取当前运行环境的字节码，合约部署时是合约部署字节码，部署完成之后是当前合约字节码。一般来说我们判断是否是在构造函数中，用的是EXTCODESIZE，传入合约地址取size，在构造过程中由于字段还没有写入合约的code字段，所以取到是0。

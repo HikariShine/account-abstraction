@@ -83,6 +83,7 @@ abstract contract StakeManager is IStakeManager {
     }
 
     /// @inheritdoc IStakeManager
+    // 该方法用于直接添加质押eth,一个账户在合约内所有钱等于deposit加stake。但stake是锁定的，这个方法等于直接把msg.value添加到stake中，并增加unstakeDelaySec
     function addStake(uint32 unstakeDelaySec) external virtual payable {
         DepositInfo storage info = deposits[msg.sender];
         require(unstakeDelaySec > 0, InvalidUnstakeDelay(unstakeDelaySec, info.unstakeDelaySec));
