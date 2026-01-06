@@ -20,7 +20,9 @@ contract SimpleAccountFactory {
     error NotSenderCreator(address msgSender, address entity, address senderCreator);
 
     constructor(IEntryPoint _entryPoint) {
-        accountImplementation = new SimpleAccount(_entryPoint);
+        accountImplementation = new SimpleAccount(_entryPoint); // 这个工厂部署后，accountImplementation就有了
+        // 注意此时SimpleAccout的字节码中已经有entryPoint了，因为immutable _entryPoint声明，令字节码中的_entryPoint变量直接就是地址了
+        // 所以这里的accountImplementation字节码中已经包含了entryPoint地址
         senderCreator = _entryPoint.senderCreator();
     }
 

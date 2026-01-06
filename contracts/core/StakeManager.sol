@@ -105,6 +105,7 @@ abstract contract StakeManager is IStakeManager {
     }
 
     /// @inheritdoc IStakeManager
+    // 解锁质押，这里修改质押标志，同时修改可以提取的时间
     function unlockStake() external virtual {
         DepositInfo storage info = deposits[msg.sender];
         require(info.unstakeDelaySec != 0, NotStaked(info.stake, info.unstakeDelaySec, info.staked));
@@ -116,6 +117,7 @@ abstract contract StakeManager is IStakeManager {
     }
 
     /// @inheritdoc IStakeManager
+    // 这里提取质押，withdrawAddress是提取到的地址，msg.sender决定自己的质押提取到谁的账户
     function withdrawStake(address payable withdrawAddress) external virtual {
         DepositInfo storage info = deposits[msg.sender];
         uint256 stake = info.stake;
@@ -134,6 +136,7 @@ abstract contract StakeManager is IStakeManager {
     }
 
     /// @inheritdoc IStakeManager
+    // 直接提取钱包里的钱到某个账户
     function withdrawTo(
         address payable withdrawAddress,
         uint256 withdrawAmount
