@@ -31,6 +31,7 @@ contract SimpleAccountFactory {
      * returns the address even if the account is already deployed.
      * Note that during UserOperation execution, this method is called only if the account is not deployed.
      * This method returns an existing account address so that entryPoint.getSenderAddress() would work even after account creation
+     * 这里要求创建账户的调用者是senderCreator，这个是entrypoint的senderCreator，用于判断调用者是否是entrypoint。
      */
     function createAccount(address owner, uint256 salt) public returns (SimpleAccount ret) {
         require(msg.sender == address(senderCreator),
@@ -40,11 +41,14 @@ contract SimpleAccountFactory {
                 address(senderCreator)
             )
         );
+        // 计算create2的地址
         address addr = getAddress(owner, salt);
+        // 如果合约已经部署，则直接返回
         uint256 codeSize = addr.code.length;
         if (codeSize > 0) {
             return SimpleAccount(payable(addr));
         }
+        // 未部署的情况，部署ERC1967Proxy合约，实现为accountImplementation。构造函数执行过程中会执行initialize方法，传入owner。
         ret = SimpleAccount(payable(new ERC1967Proxy{salt : bytes32(salt)}(
                 address(accountImplementation),
                 abi.encodeCall(SimpleAccount.initialize, (owner))
@@ -55,6 +59,7 @@ contract SimpleAccountFactory {
      * calculate the counterfactual address of this account as it would be returned by createAccount()
      */
     function getAddress(address owner,uint256 salt) public virtual view returns (address) {
+        // 标准的create2计算，这里注意一点，creationCode是ERC1967Proxy的部署字节码，包含部署过程中执行的代码。这里最后拼上了两个内容，则是ERC1967Proxy合约的两个构造参数，拼起来才是完整的部署字节码
         return Create2.computeAddress(bytes32(salt), keccak256(abi.encodePacked(
                 type(ERC1967Proxy).creationCode,
                 abi.encode(

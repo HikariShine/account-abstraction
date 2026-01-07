@@ -65,7 +65,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
     constructor() EIP712(DOMAIN_NAME, DOMAIN_VERSION)  {
     }
 
-    modifier nonReentrant() {
+    modifier nonReentrant() { // 这个导致msg.sender不能是带代理的eoa账户，否则会有问题。
         require(
             // solhint-disable avoid-tx-origin
             tx.origin == msg.sender && msg.sender.code.length == 0,
@@ -75,6 +75,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
     }
 
     /// @inheritdoc IEntryPoint
+    // 主要入口方法，一般由bundler调用，进行验证和执行。
     function handleOps(
         PackedUserOperation[] calldata ops,
         address payable beneficiary
@@ -157,10 +158,18 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
     }
 
     /// @inheritdoc IEntryPoint
+    // 计算userOp的hash，同签名逻辑。
     function getUserOpHash(
         PackedUserOperation calldata userOp
     ) public view returns (bytes32) {
+        // 正常没有7702时，这里overrideInitCodeHash返回0，使用userOp中的initCode的hash。如果
+        // 如果initCode以0x7702开始，则表示user是一个EIP7702账户，使用自己的账户作为合约Account即可。
+        // 同时返回codeHash逻辑为：initCode长度小于20返回代理地址的hash，大于20返回(代理地址加上initCode从20到最后的字节)的hash。
+        // 这里20字节是要去掉开头的0x7702(会前面补0扩展为20字节)，initCode = 0x7702 || optionalPayload，其实就是把0x7702扩充成20字节当做一个地址使用
         bytes32 overrideInitCodeHash = Eip7702Support._getEip7702InitCodeHashOverride(userOp);
+        // userOp.hash方法来自UserOperationLib.sol，这里计算方式是把几个字段abi编码，再计算Keccak256(不定长字段单独计算Keccak256)
+        // 这里toTypedDataHash是EIP712规范，0x1901拼接32字节的domainSeparator，再拼接32字节的hash，最后再计算拼好的66字节的hash，即结果
+        // 这里override的作用还得等7702看完才知道
         return
             MessageHashUtils.toTypedDataHash(getDomainSeparatorV4(), userOp.hash(overrideInitCodeHash));
     }
@@ -171,7 +180,9 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
     }
 
     /// @inheritdoc IEntryPoint
+    // 获取sender对应的合约钱包地址，SimpleAccount地址
     function getSenderAddress(bytes calldata initCode) external virtual {
+        // 调用senderCreator的createSender方法，创建sender合约，返回地址。如果已有合约则直接返回。
         address sender = senderCreator().createSender(initCode);
         revert SenderAddressResult(sender);
     }
@@ -352,11 +363,13 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         unchecked {
             opsLen = ops.length;
             for (uint256 i = 0; i < opsLen; i++) {
+                // 第一步，在执行真实调用前做验证
                 UserOpInfo memory opInfo = opInfos[opIndexOffset + i];
                 (
                     uint256 validationData,
                     uint256 pmValidationData
                 ) = _validatePrepayment(opIndexOffset + i, ops[i], opInfo);
+                // 验证账户和paymaster的验证结果
                 _validateAccountAndPaymasterValidationData(
                     opIndexOffset + i,
                     validationData,
@@ -454,6 +467,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      * Copy general fields from userOp into the memory opInfo structure.
      * @param userOp  - The user operation.
      * @param mUserOp - The memory user operation.
+     * 把packed拆分成UserOp，主要是拆分几个字段
      */
     function _copyUserOpToMemory(
         PackedUserOperation calldata userOp,
@@ -502,30 +516,36 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      * @param opIndex  - The operation index.
      * @param opInfo   - The operation info.
      * @param initCode - The init code for the smart contract account.
+     * 如果sender不存在，则创建
      */
     function _createSenderIfNeeded(
         uint256 opIndex,
         UserOpInfo memory opInfo,
         bytes calldata initCode
     ) internal virtual {
-        if (initCode.length != 0) {
+        if (initCode.length != 0) { // 传入参数长度为0则不执行任何操作
             address sender = opInfo.mUserOp.sender;
-            if (Eip7702Support._isEip7702InitCode(initCode)) {
-                if (initCode.length > 20) {
+            if (Eip7702Support._isEip7702InitCode(initCode)) { // 如果InitCode是0x7702开头(也可能是二十字节的结尾)，也就是eip7702合约
+                if (initCode.length > 20) { // 大于20的情况下，说明有其他的初始化内容，需要进行初始化
                     // Already validated it is an EIP-7702 delegate (and hence, already has code) - see getUserOpHash()
                     // Note: Can be called multiple times as long as an appropriate initCode is supplied
                     senderCreator().initEip7702Sender{
                             gas: opInfo.mUserOp.verificationGasLimit
-                        }(sender, initCode[20 :]);
+                        }(sender, initCode[20 :]); // 使用initEip7702Sender方法进行初始化，传入sender地址和代码
+                    // 获取代理地址，这个使用的是Eip7702Support.sol里的_getEip7702Delegate方法
                     address delegate = sender._getEip7702Delegate();
                     emit EIP7702AccountInitialized(opInfo.userOpHash, sender, delegate);
                 }
+                // 7702直接返回
                 return;
             }
+            // 小于20是错误的，大于等于20才对
             if (initCode.length < 20) {
                 revert FailedOp(opIndex, "AA99 initCode too small");
             }
+            // 根据initCode拿到工厂地址
             address factory = address(bytes20(initCode[0 : 20]));
+            // 如果sender已经有代码了，则直接返回
             if (sender.code.length != 0) {
                 // ignoring the initcode for an existing 'sender' contract
                 emit IgnoredInitCode(
@@ -535,11 +555,13 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
                 );
                 return;
             }
+            // 否则创建sender，传入的gas是verificationGasLimit
             address sender1 = senderCreator().createSender{
                     gas: opInfo.mUserOp.verificationGasLimit
                 }(initCode);
             if (sender1 == address(0))
                 revert FailedOp(opIndex, "AA13 initCode failed or OOG");
+            // 要求地址相同
             if (sender1 != sender)
                 revert FailedOp(opIndex, "AA14 initCode must return sender");
             if (sender1.code.length == 0)
@@ -577,17 +599,23 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         unchecked {
             MemoryUserOp memory mUserOp = opInfo.mUserOp;
             address sender = mUserOp.sender;
+            // 创建sender，如果sender没有代码的话
             _createSenderIfNeeded(opIndex, opInfo, op.initCode);
+            // 取到paymaster
             address paymaster = mUserOp.paymaster;
             uint256 missingAccountFunds = 0;
-            if (paymaster == address(0)) {
-                uint256 bal = balanceOf(sender);
+            if (paymaster == address(0)) { // 如果paymaster是空，则要求用sender支付
+                uint256 bal = balanceOf(sender); // 获取sender存入的balance
+                // 如果余额大于需要的，则没有missing，否则把missing放入
                 missingAccountFunds = bal > requiredPrefund
                     ? 0
                     : requiredPrefund - bal;
             }
+            // 执行validateUserOp验证操作
             validationData = _callValidateUserOp(opIndex, op, opInfo, missingAccountFunds);
+            // 如果paymaster为0，此时需要把requiredPrefund提前扣减
             if (paymaster == address(0)) {
+                // 直接把sender的deposit减少
                 if (!_tryDecrementDeposit(sender, requiredPrefund)) {
                     revert FailedOp(opIndex, "AA21 didn't pay prefund");
                 }
@@ -615,19 +643,35 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         address sender = opInfo.mUserOp.sender;
         bool success;
         {
+            // 同样的内存指针操作
             uint256 saveFreePtr = _getFreePtr();
+            // 执行validateUserOp调用，调用sender的validateUserOp方法，传入参数
             bytes memory callData = abi.encodeCall(IAccount.validateUserOp, (op, opInfo.userOpHash, missingAccountFunds));
+            // 在sender的validateUserOp操作中，主要做了三件事：1. 验证签名。2. 验证nonce。3. 使用account余额支付missingAccountFunds到entrypoint
             assembly ("memory-safe"){
                 success := call(gasLimit, sender, 0, add(callData, 0x20), mload(callData), 0, 32)
+                // 返回validation数据，是sender返回的。返回的包括签名验证结果和时间有效时间范围
+                // @return validationData - Signature and time-range of this operation.
+                // 前20字节表示结果，0是验证成功，1是签名失败，其他情况是一个aggregator地址
+                //  <20-byte> aggregatorOrSigFail - 0 for valid signature, 1 to mark signature failure,
+                //  otherwise, an address of an aggregator contract.
+                // 再后面6个字节，这个交易最晚验证时间，超过这个时间就不给验证了，视为失败。0表示无期限。
+                //  <6-byte> validUntil - Last timestamp this operation is valid at, or 0 for "indefinitely"
+                // 再后面6个字节表示什么时候可以验证这个交易，在这之前不验证
+                //  <6-byte> validAfter - first timestamp this operation is valid
+                // 如果没有时间区域，则不验证，只看签名。一般最好是带时间范围，避免一个交易过晚被执行。
+                //  If the account doesn't use time-range, it is enough to return
+                //  SIG_VALIDATION_FAILED value (1) for signature failure.
+                //  Note that the validation code cannot use block.timestamp (or block.number) directly.
                 validationData := mload(0)
-            // any return data size other than 32 is considered failure
+                // any return data size other than 32 is considered failure
                 if iszero(eq(returndatasize(), 32)) {
                     success := 0
                 }
             }
             _restoreFreePtr(saveFreePtr);
         }
-        if (!success) {
+        if (!success) { // 如果验证失败
             if (sender.code.length == 0) {
                 revert FailedOp(opIndex, "AA20 account not deployed");
             } else {
@@ -647,6 +691,8 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      * @param opInfo                             - The operation info.
      * @return context                           - The Paymaster-provided value to be passed to the 'postOp' function later
      * @return validationData                    - The Paymaster's validationData.
+     * paymaster是代付手续费的，一般提供dex的网站会给一个paymaster，但是paymaster要支付复用是需要经过网站服务端验证的，只有验证通过才会返回给前端让用户带上paymaster信息
+     * 一般paymaster信息中会包含本次交易的信息，避免滥用。同时客户端提交交易到后端给bundler之前，服务端会再次验证数据避免滥用。
      */
     function _validatePaymasterPrepayment(
         uint256 opIndex,
@@ -654,27 +700,38 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         UserOpInfo memory opInfo
     ) internal virtual returns (bytes memory context, uint256 validationData) {
         unchecked {
+            // 保留下当前剩余gas
             uint256 preGas = gasleft();
             MemoryUserOp memory mUserOp = opInfo.mUserOp;
             address paymaster = mUserOp.paymaster;
+            // prefund是根据几个limit乘以price计算出来的
             uint256 requiredPreFund = opInfo.prefund;
+            // 减少paymaster的deposit
             if (!_tryDecrementDeposit(paymaster, requiredPreFund)) {
                 revert FailedOp(opIndex, "AA31 paymaster deposit too low");
             }
+            // paymaster验证用的gasLimit
             uint256 pmVerificationGasLimit = mUserOp.paymasterVerificationGasLimit;
+            // 调用paymaster的验证userOp操作
             (context, validationData) = _callValidatePaymasterUserOp(opIndex, op, opInfo);
+            // 不能超过pmVerificationGasLimit
             if (preGas - gasleft() > pmVerificationGasLimit) {
                 revert FailedOp(opIndex, "AA36 over pmVerificationGasLimit");
             }
+            // 最后返回Paymaster的验证结果
         }
     }
-
+    // 验证paymaster
     function _callValidatePaymasterUserOp(
         uint256 opIndex,
         PackedUserOperation calldata op,
         UserOpInfo memory opInfo
     ) internal virtual returns (bytes memory context, uint256 validationData)  {
+        // 一如既往的内存操作
         uint256 freePtr = _getFreePtr();
+        // 生成调用参数。在paymaster的validatePaymasterUserOp方法中，接受参数PackedUserOperation, userOpHash，prefund(最大消费gas金额)
+        // 该方法返回一个bytes memory context，用于标记这次验证的context，用于在当前tx的paymaster的postop中执行，这两个要关联起来
+        // 和uint256 validationData
         bytes memory validatePaymasterCall = abi.encodeCall(
             IPaymaster.validatePaymasterUserOp,
             (op, opInfo.userOpHash, opInfo.prefund)
@@ -698,9 +755,16 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
             //
             // we use freePtr, fetched before calling encodeCall, as return data pointer.
             // this way we reuse that memory without unnecessary memory expansion
+            // 返回值也是abi编码的，结构如下：
+            // 位置 | 内容 | 说明
+            // 0-31  | 64   | context的偏移量（总是64）
+            // 32-63 | validationData | 验证数据
+            // 64-95 | contextLength | context的长度
+            // 96+   | context数据    | 实际的context内容（32字节对齐）
             returndatacopy(freePtr, 0, len)
             validationData := mload(add(freePtr, 32))
             contextOffset := mload(freePtr)
+            // 返回context，也就是指向返回值的内存位置，也即bytes在内存中的表示形式
             context := add(freePtr, 64)
             contextLength := mload(context)
         }
@@ -715,11 +779,13 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
                 revert FailedOpWithRevert(opIndex, "AA35 malformed paymaster data", Exec.getReturnData(REVERT_REASON_MAX_LEN));
             }
         }
+        // 前面用了内存，但是并没有移动空闲指针，这里把指针移动了，顺便也相当于清理了别的内存空间
         finalizeAllocation(freePtr, len);
     }
 
     /**
      * Revert if either account validationData or paymaster validationData is expired.
+     * 验证两个验证结果
      * @param opIndex                 - The operation index.
      * @param validationData          - The account validationData.
      * @param paymasterValidationData - The paymaster validationData.
@@ -807,18 +873,26 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
     internal virtual
     returns (uint256 validationData, uint256 paymasterValidationData)
     {
+        // 先保存现在的gas，一会儿计算剩余的gas
         uint256 preGas = gasleft();
+        // 内存引用
         MemoryUserOp memory mUserOp = outOpInfo.mUserOp;
+        // 把calldata数据拷贝到内存中
         _copyUserOpToMemory(userOp, mUserOp);
 
         // 'getUserOpHash' uses temporary memory allocation and all data allocated inside can be reused after it returns
+        // 这一步保存内存指针
         uint256 freePtr = _getFreePtr();
+        // 计算hash，和ts里规则相同
         outOpInfo.userOpHash = getUserOpHash(userOp);
+        // 恢复内存指针，目的是让上一步用的内存空间释放(内存复用会不会有问题)
         _restoreFreePtr(freePtr);
 
         // Validate all numeric values in userOp are well below 128 bit, so they can safely be added
         // and multiplied without causing overflow.
+        // 取到验证阶段的gas limit
         uint256 verificationGasLimit = mUserOp.verificationGasLimit;
+        // 取几个gas limit相关的值中的最大值，用或运算
         uint256 maxGasValues = mUserOp.preVerificationGas |
                     verificationGasLimit |
                         mUserOp.callGasLimit |
@@ -826,10 +900,13 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
                         mUserOp.paymasterPostOpGasLimit |
                         mUserOp.maxFeePerGas |
                         mUserOp.maxPriorityFeePerGas;
+        // 最大值不能超过uint120
         require(maxGasValues <= type(uint120).max, FailedOp(opIndex, "AA94 gas values overflow"));
-
+        // 根据参数计算提前需要的gas费用
         uint256 requiredPreFund = _getRequiredPrefund(mUserOp);
+        // 保存一下
         outOpInfo.prefund = requiredPreFund;
+        // 验证账户是否足够支付prefund，还会调用sender方法来支付prefund，并进行sender验证
         validationData = _validateAccountPrepayment(
             opIndex,
             userOp,
@@ -838,17 +915,20 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         );
 
         require(
+            // 这里验证user的nonce。注意在SimpleAccount里也可以添加nonce验证
+            // 注意nonce不能跳，同时前192位是key，后面是这个key对应的nonce
             _validateAndUpdateNonce(mUserOp.sender, mUserOp.nonce),
             FailedOp(opIndex, "AA25 invalid account nonce")
         );
 
         unchecked {
-            if (preGas - gasleft() > verificationGasLimit) {
+            if (preGas - gasleft() > verificationGasLimit) { // 要求用掉的gas小于verificationGasLimit，否则报错
                 revert FailedOp(opIndex, "AA26 over verificationGasLimit");
             }
         }
 
         bytes memory context;
+        // 下面开始验证paymaster，如果有的话
         if (mUserOp.paymaster != address(0)) {
             (context, paymasterValidationData) = _validatePaymasterPrepayment(
                 opIndex,
@@ -857,7 +937,9 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
             );
         }
         unchecked {
+            // 保存内存中的contextOffset，好处是不用整个内存数据传递，优化gas使用
             outOpInfo.contextOffset = _getOffsetOfMemoryBytes(context);
+            // preOp的gas占用，是本方法的使用加上预估的preVerificationGas
             outOpInfo.preOpGas = preGas - gasleft() + userOp.preVerificationGas;
         }
     }
@@ -957,6 +1039,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
     /**
      * The offset of the given bytes in memory.
      * @param data - The bytes to get the offset of.
+     * 这里data在yul中使用时，表示的是内存位置，实际在solidity中则是增加了mload(offset)
      */
     function _getOffsetOfMemoryBytes(
         bytes memory data

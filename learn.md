@@ -776,3 +776,39 @@ RLP对整数的编码规则（针对非负整数）
 # 字节码补充
 
 CODESIZE和CODECOPY字节码：这个表示取当前运行环境的字节码，合约部署时是合约部署字节码，部署完成之后是当前合约字节码。一般来说我们判断是否是在构造函数中，用的是EXTCODESIZE，传入合约地址取size，在构造过程中由于字段还没有写入合约的code字段，所以取到是0。
+
+# eip7702之后code长度
+
+EIP-7702 引入了一种机制，允许 EOA（Externally Owned Account）通过新交易类型（0x04）设置一个委托（delegation），本质上是将 EOA 的代码设置为一个特殊的委托指示器（0xef0100 加上 authority 地址），从而实现代理执行。
+代理地址信息存储位置
+
+在交易层面：代理地址（即 authority 地址）最初包含在交易的 authorization_list 字段中，这是一个授权元组列表，每个元组包括 chain_id、address（即代理地址）、nonce 等信息，并通过签名验证。
+在账户状态层面：一旦交易执行并验证通过，EOA 的 code 字段会被永久设置为委托指示器（0xef0100 || authority_address），这是一个 23 字节的固定值。这个 code 字段位于 EOA 的账户状态中（state trie 中的 code 槽）。这不是临时设置，而是永久的，除非后续通过另一笔交易（如设置为空代码）来清除它。即使交易回滚，已处理的委托也不会回滚。
+
+## msg.sender.code.length 的行为
+如果 EOA 已设置了这种委托：
+
+msg.sender 仍然是 EOA 的地址。
+但 EOA 的 code 现在是那个 23 字节的委托指示器。
+因此，在 Solidity 中，msg.sender.code.length 会返回 非 0，具体是 23（委托指示器的长度），而不是 0，也不是代理地址实际代码的长度。
+额外说明：在实际执行时，EVM 会根据这个指示器加载并执行代理地址的代码（在 EOA 的上下文中）。如果你想获取代理代码的实际长度，需要通过其他方式（如 EXTCODESIZE on authority address）来检查，而不是直接用 msg.sender.code.length。
+
+如使用请求：
+```
+{
+    "jsonrpc": "2.0",
+    "method": "eth_getCode",
+    "params": [
+        "0x5c319c8E6C0530fb86C993bd6D2AAc75a057512F", "latest"
+    ],
+    "id": 0
+}
+```
+获得的结果是：
+```
+{
+    "jsonrpc": "2.0",
+    "id": 0,
+    "result": "0xef0100cc0c946eecf01a4bc76bc333ea74ceb04756f17b" // 前面固定前缀ef0100，后面是地址
+}
+```

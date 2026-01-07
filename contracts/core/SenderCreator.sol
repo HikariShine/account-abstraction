@@ -34,11 +34,13 @@ contract SenderCreator is ISenderCreator {
         bytes calldata initCode
     ) external returns (address sender) {
         require(msg.sender == entryPoint, NotFromEntryPoint(msg.sender, address(this), entryPoint));
+        // SimpleAccountFactory地址
         address factory = address(bytes20(initCode[0 : 20]));
-
+        // 取initData
         bytes memory initCallData = initCode[20 :];
         bool success;
         assembly ("memory-safe") {
+            // 执行调用，正常来说都是调用 createAccount方法，但也可能有其他实现
             success := call(
                 gas(),
                 factory,
@@ -48,7 +50,7 @@ contract SenderCreator is ISenderCreator {
                 0,
                 32
             )
-            if success {
+            if success { // 成功则返回地址
                 sender := mload(0)
             }
         }
