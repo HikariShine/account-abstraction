@@ -87,16 +87,27 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
 
             uint256 collected = 0;
             emit BeforeExecution();
-
+            // 每次执行collected增加，这个预期是每次执行消耗的gasfee
             for (uint256 i = 0; i < opslen; i++) {
                 collected += _executeUserOp(i, ops[i], opInfos[i]);
             }
-
+            // 最后补偿结果，其实就是给beneficiary奖励
             _compensate(beneficiary, collected);
         }
     }
 
     /// @inheritdoc IEntryPoint
+    /**
+     * 多个聚合操作，opsPerAggregator是个数组，每个opsPerAggregator包含一个PackedUserOperation数组
+     * Aggregator（也叫 Aggregator contract 或 Authorizer）是一个可选的智能合约实体，它允许多个 UserOperation 共享同一个签名验证过程，而不是每个 UserOp 单独验证签名。
+     * 其实现原理也很简单，验签在签，后面userOp的验签方法，调用SimpleAccount时，该合约返回数据里的前20个字节设置为aggregator地址即可，表示account认可这个aggregator的验签逻辑
+     * 正常情况下（无 aggregator）：每个 UserOp 的签名由其 sender（account 合约）的 validateUserOp 函数单独验证 → 签名数据重复上链 → calldata 成本高，尤其是批量操作时。
+     * 使用 aggregator：多个 UserOp 可以用同一个聚合签名（aggregated signature）来一次性验证 → 节省 calldata gas，提高批量效率和 scalability。
+     * 这特别适用于：
+     * BLS 签名（Boneh–Lynn–Shacham）等支持原生聚合的方案（一个聚合签名验证多个独立消息）。
+     * 其他自定义聚合逻辑（比如多签、session key 聚合、设备绑定签名等）。
+     * Rollup / L2 场景：减少 calldata 开销（因为 L2 经常把数据 post 到 L1）。
+     */
     function handleAggregatedOps(
         UserOpsPerAggregator[] calldata opsPerAggregator,
         address payable beneficiary
@@ -116,7 +127,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
                     SignatureValidationFailed(address(aggregator))
                 );
 
-                if (address(aggregator) != address(0)) {
+                if (address(aggregator) != address(0)) { // 如果有aggregator，则验证签名
                     // solhint-disable-next-line no-empty-blocks
                     try aggregator.validateSignatures(ops, opa.signature) {} catch {
                         revert SignatureValidationFailed(address(aggregator));
@@ -128,6 +139,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
 
             UserOpInfo[] memory opInfos = new UserOpInfo[](totalOps);
 
+            // 这个流程和handleUserOp里差不多
             uint256 opIndex = 0;
             for (uint256 a = 0; a < opasLen; a++) {
                 UserOpsPerAggregator calldata opa = opsPerAggregator[a];
@@ -141,6 +153,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
 
             uint256 collected = 0;
             opIndex = 0;
+            // 同上，多了层循环
             for (uint256 a = 0; a < opasLen; a++) {
                 UserOpsPerAggregator calldata opa = opsPerAggregator[a];
                 emit SignatureAggregatorChanged(address(opa.aggregator));
@@ -223,7 +236,9 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      */
     function _compensate(address payable beneficiary, uint256 amount) internal virtual {
         require(beneficiary != address(0), InvalidBeneficiary(beneficiary));
+        // 清理currentUserOpHash
         currentUserOpHash = bytes32(0);
+        // 把本次交易的手续费转给beneficiary，一般都是bundler自己
         (bool success, bytes memory ret) = beneficiary.call{value: amount}("");
         require(success, FailedSendToBeneficiary(beneficiary, amount, ret));
     }
@@ -234,6 +249,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      * @param userOp     - The userOp to execute.
      * @param opInfo     - The opInfo filled by validatePrepayment for this userOp.
      * @return collected - The total amount this userOp paid.
+     * 前面校验完成，这里执行用户操作
      */
     function _executeUserOp(
         uint256 opIndex,
@@ -242,55 +258,65 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
     )
     internal virtual
     returns (uint256 collected) {
+        // 记录执行前gas
         uint256 preGas = gasleft();
+        // 当前用户操作的opHash，记录在transient中
         currentUserOpHash = opInfo.userOpHash;
+        // 取到context
         bytes memory context = _getMemoryBytesFromOffset(opInfo.contextOffset);
         bool success;
         {
             uint256 saveFreePtr = _getFreePtr();
+            // 取到实际调用的calldata
             bytes calldata callData = userOp.callData;
             bytes memory innerCall;
             bytes4 methodSig;
             assembly ("memory-safe") {
                 let len := callData.length
-                if gt(len, 3) {
+                if gt(len, 3) { // 长度大于3，则加载四字节的方法签名，这里是加载32字节，再转为取byte4，这就是取前四个字节
                     methodSig := calldataload(callData.offset)
                 }
             }
+            // 这里是一个特殊逻辑，如果用户请求的calldata以executeUserOp方法selector开头，则执行executeUserOp方法调用
             if (methodSig == IAccountExecute.executeUserOp.selector) {
+                // 如果是executeUserOp方法，则传递userOp和userOpHash过去，这个主要看account的视线
                 bytes memory executeUserOp = abi.encodeCall(IAccountExecute.executeUserOp, (userOp, opInfo.userOpHash));
+                // this.innerHandleOp传入的是一个选择器，这里innerCall方法相当于编码了一个当前合约调用，主要目的是开启一个新的调用上下文(新的内存和栈)
                 innerCall = abi.encodeCall(this.innerHandleOp, (executeUserOp, opInfo, context));
             } else
-            {
+            {   // 同上，但是参数穿的是callData
                 innerCall = abi.encodeCall(this.innerHandleOp, (callData, opInfo, context));
             }
             assembly ("memory-safe") {
+                // 调用本合约方法
                 success := call(gas(), address(), 0, add(innerCall, 0x20), mload(innerCall), 0, 32)
+                // 返回结果，这个结果是执行使用到的gasfee
                 collected := mload(0)
             }
+            // 恢复内存
             _restoreFreePtr(saveFreePtr);
         }
-        if (!success) {
+        if (!success) { // 调用未成功，则获取失败原因
             bytes32 innerRevertCode;
             assembly ("memory-safe") {
-                let len := returndatasize()
-                if eq(32, len) {
+                let len := returndatasize() // 取返回的长度
+                if eq(32, len) { // 如果长度等于32，则这个字节是innerRevertCode
                     returndatacopy(0, 0, 32)
                     innerRevertCode := mload(0)
                 }
             }
-            if (innerRevertCode == INNER_OUT_OF_GAS) {
+            if (innerRevertCode == INNER_OUT_OF_GAS) { // 如果是INNER_OUT_OF_GAS
                 // handleOps was called with gas limit too low. abort entire bundle.
                 // can only be caused by bundler (leaving not enough gas for inner call)
                 revert FailedOp(opIndex, "AA95 out of gas");
-            } else if (innerRevertCode == INNER_REVERT_LOW_PREFUND) {
+            } else if (innerRevertCode == INNER_REVERT_LOW_PREFUND) { // 如果是INNER_REVERT_LOW_PREFUND
                 // innerCall reverted on prefund too low. treat entire prefund as "gas cost"
-                uint256 actualGas = preGas - gasleft() + opInfo.preOpGas;
-                uint256 actualGasCost = opInfo.prefund;
-                _emitPrefundTooLow(opInfo);
-                _emitUserOperationEvent(opInfo, false, actualGasCost, actualGas);
-                collected = actualGasCost;
-            } else {
+                uint256 actualGas = preGas - gasleft() + opInfo.preOpGas; // 当前执行使用的gas加上preOpGas等于实际gas
+                uint256 actualGasCost = opInfo.prefund; // prefund为根据五个limit参数计算出来的gasfee价值，非实际使用
+                _emitPrefundTooLow(opInfo); // 触发prefund太少
+                _emitUserOperationEvent(opInfo, false, actualGasCost, actualGas); // 触发用户操作事件
+                collected = actualGasCost; // 返回实际使用的gas，这个感觉主要是给模拟用的，实际调用到这里就失败了
+            } else { // 其他情况，从返回数据获取失败原因，一般是字符串原因
                 uint256 freePtr = _getFreePtr();
                 emit PostOpRevertReason(
                     opInfo.userOpHash,
@@ -299,8 +325,10 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
                     Exec.getReturnData(REVERT_REASON_MAX_LEN)
                 );
                 _restoreFreePtr(freePtr);
-
+                // 实际gas使用
                 uint256 actualGas = preGas - gasleft() + opInfo.preOpGas;
+                // 执行postExecution，这个post是revert也需要执行的，传入类型，opInfo，上下文和上面的实际gas使用
+                // collected是实际使用的gasfee，这里原因固定是postOpReverted
                 collected = _postExecution(
                     IPaymaster.PostOpMode.postOpReverted,
                     opInfo,
@@ -369,7 +397,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
                     uint256 validationData,
                     uint256 pmValidationData
                 ) = _validatePrepayment(opIndexOffset + i, ops[i], opInfo);
-                // 验证账户和paymaster的验证结果
+                // 验证账户和paymaster的验证结果，有错误直接revert
                 _validateAccountAndPaymasterValidationData(
                     opIndexOffset + i,
                     validationData,
@@ -412,6 +440,8 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      * @param opInfo   - The UserOpInfo struct.
      * @param context  - The context bytes.
      * @return actualGasCost - the actual cost in eth this UserOperation paid for gas
+     * 这个在_executeUserOp中通过call调用，这里执行了_postExecution。如果这里revert了，则在上一层执行_postExecution
+     * 返回实际的gasCost，注意这个gascost是gas*fee
      */
     function innerHandleOp(
         bytes memory callData,
@@ -419,12 +449,14 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         bytes calldata context
     ) external virtual returns (uint256 actualGasCost) {
         uint256 preGas = gasleft();
+        // 只能被自己call
         require(msg.sender == address(this), InternalFunction());
         MemoryUserOp memory mUserOp = opInfo.mUserOp;
-
+        // 调用时的gasLimit限制
         uint256 callGasLimit = mUserOp.callGasLimit;
         unchecked {
         // handleOps was called with gas limit too low. abort entire bundle.
+        // 剩余gas小于调用时的限制，则revert，说明out of gas了
             if (
                 gasleft() * 63 / 64 <
                 callGasLimit +
@@ -437,11 +469,14 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
                 }
             }
         }
-
+        // 先设置为成功
         IPaymaster.PostOpMode mode = IPaymaster.PostOpMode.opSucceeded;
-        if (callData.length > 0) {
+        if (callData.length > 0) { // 如果有calldata，则调用sender，原封不动的传calldata，并限制gaslimit
+            // 当是SimpleAccount时，这个calldata以execute和executeBacth开头，调这两个方法之一，如果是IAccountExecute则是executeUserOp方法
+            // 所以这里的calldata里面包含的SimpleAccount的方法签名和参数，这个参数里面还是有调其他合约的calldata
             bool success = Exec.call(mUserOp.sender, 0, callData, callGasLimit);
             if (!success) {
+                // 调用返回revert，则获取revert reason
                 uint256 freePtr = _getFreePtr();
                 bytes memory result = Exec.getReturnData(REVERT_REASON_MAX_LEN);
                 if (result.length > 0) {
@@ -453,12 +488,15 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
                     );
                 }
                 _restoreFreePtr(freePtr);
+                // 设置mode为失败
                 mode = IPaymaster.PostOpMode.opReverted;
             }
         }
 
         unchecked {
+            // 执行完成，再计算下实际gas使用
             uint256 actualGas = preGas - gasleft() + opInfo.preOpGas;
+            // 执行post方法
             return _postExecution(mode, opInfo, context, actualGas);
         }
     }
@@ -797,13 +835,15 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         uint256 paymasterValidationData,
         address expectedAggregator
     ) internal virtual view {
+        // 从account的验证数据里提取aggregator，并验证是否在有效范围内
         (address aggregator, bool outOfValidityRange, bool isBlockRange) = _getValidationData(
             validationData
         );
+        // 请求参数里会传入aggregator，这里要验证两者一致，也就是说account自己要知道支持哪个aggregator
         if (expectedAggregator != aggregator) {
             revert FailedOp(opIndex, "AA24 signature error");
         }
-        if (outOfValidityRange) {
+        if (outOfValidityRange) { // 时间超限
             if (isBlockRange) {
                 revert FailedOp(opIndex, "AA27 outside valid block range");
             }
@@ -812,12 +852,14 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         // pmAggregator is not a real signature aggregator: we don't have logic to handle it as address.
         // Non-zero address means that the paymaster fails due to some signature check (which is ok only during estimation).
         address pmAggregator;
+        // 这里paymaster其实没有aggregator，所以下面要求为0
         (pmAggregator, outOfValidityRange, isBlockRange) = _getValidationData(
             paymasterValidationData
         );
         if (pmAggregator != address(0)) {
             revert FailedOp(opIndex, "AA34 signature error");
         }
+        // 时间区间判断
         if (outOfValidityRange) {
             if (isBlockRange) {
                 revert FailedOp(opIndex, "AA37 paymaster inval block range");
@@ -832,15 +874,19 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      * @param validationData - The packed validation data (sigFailed, validAfter, validUntil).
      * @return aggregator the aggregator of the validationData
      * @return outOfValidityRange true if current time is outside the time range of this validationData.
+     * @return isBlockRange 表示范围限制是否是block，false表示是时间
      */
     function _getValidationData(
         uint256 validationData
     ) internal virtual view returns (address aggregator, bool outOfValidityRange, bool isBlockRange) {
+        // 都是0，直接验证通过
         if (validationData == 0) {
             return (address(0), false, false);
         }
+        // 拆分为三部分：ValidationData(aggregator, validAfter, validUntil)
         ValidationData memory data = _parseValidationData(validationData);
         // using top bit of 'validAfter' and 'validUntil' to indicate block-range instead of time-range
+        // 这里还有个特殊逻辑，如果64bit的数据，最高bit是1，表示后面内容使用的是block，而不是time
         if (data.validAfter >= VALIDITY_BLOCK_RANGE_FLAG && data.validUntil >= VALIDITY_BLOCK_RANGE_FLAG) {
             uint48 validAfterBlock = data.validAfter & VALIDITY_BLOCK_RANGE_MASK;
             uint48 validUntilBlock = data.validUntil & VALIDITY_BLOCK_RANGE_MASK;
@@ -951,9 +997,10 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      * @param mode      - Whether is called from innerHandleOp, or outside (postOpReverted).
      * @param opInfo    - UserOp fields and info collected during validation.
      * @param context   - The context returned in validatePaymasterUserOp.
-     * @param actualGas - The gas used so far by this user operation.
+     * @param actualGas - The gas used so far by this user operation.到目前为止使用的gas
      *
      * @return actualGasCost - the actual cost in eth this UserOperation paid for gas
+     * 执行完calldata再执行这个，返回实际gas占用
      */
     function _postExecution(
         IPaymaster.PostOpMode mode,
@@ -961,61 +1008,79 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
         bytes memory context,
         uint256 actualGas
     ) internal virtual returns (uint256 actualGasCost) {
+        // 保存当前gas
         uint256 preGas = gasleft();
         unchecked {
+            // 退款地址
             address refundAddress;
             MemoryUserOp memory mUserOp = opInfo.mUserOp;
+            // 获取gasPrice，按照eip1559后的算法来计算
             uint256 gasPrice = _getUserOpGasPrice(mUserOp);
-
+            // 取到paymaster
             address paymaster = mUserOp.paymaster;
-        // Calculating a penalty for unused execution gas
+            // Calculating a penalty for unused execution gas
             {
+                // 计算前面执行花了多少gas，actualGas = preGas - gasleft() + opInfo.preOpGas
                 uint256 executionGasUsed = actualGas - opInfo.preOpGas;
                 // this check is required for the gas used within EntryPoint and not covered by explicit gas limits
+                // 当实际执行的gas和callGasLimit不同时，超过太多需要处罚，超过40000时，处罚超出的10%，直接加到actualGas里
                 actualGas += _getUnusedGasPenalty(executionGasUsed, mUserOp.callGasLimit);
             }
             uint256 postOpUnusedGasPenalty;
-            if (paymaster == address(0)) {
+            if (paymaster == address(0)) { // 退款地址，如果没有paymaster，则退款到sender
                 refundAddress = mUserOp.sender;
-            } else {
+            } else { // 如果有paymaster
                 refundAddress = paymaster;
-                if (context.length > 0) {
-                    actualGasCost = actualGas * gasPrice;
+                if (context.length > 0) { // 且paymaster context返回不为空
+                    actualGasCost = actualGas * gasPrice; // 计算实际gasCost
+                    // 执行postOp签的gasLeft
                     uint256 postOpPreGas = gasleft();
+                    // 不是postOpReverted，则可调用paymaster的postOp方法
                     if (mode != IPaymaster.PostOpMode.postOpReverted) {
+                        // 执行方法，传入几个参数，gaslimit是paymasterPostOpGasLimit，其他参数是opmode，context，这一步之前所有步骤的actualGasCost和gasPrice
                         try IPaymaster(paymaster).postOp{
                                 gas: mUserOp.paymasterPostOpGasLimit
                             }(mode, context, actualGasCost, gasPrice)
                         // solhint-disable-next-line no-empty-blocks
                         {} catch {
+                            // 失败时获取原因
                             bytes memory reason = Exec.getReturnData(REVERT_REASON_MAX_LEN);
                             revert PostOpReverted(reason);
                         }
                     }
                     // Calculating a penalty for unused postOp gas
                     // note that if postOp is reverted, the maximum penalty (10% of postOpGasLimit) is charged.
+                    // 计算postOp消耗的gas
                     uint256 postOpGasUsed = postOpPreGas - gasleft();
+                    // 计算惩罚cost
                     postOpUnusedGasPenalty = _getUnusedGasPenalty(postOpGasUsed, mUserOp.paymasterPostOpGasLimit);
                 }
             }
+            // 实际gas消耗加上惩罚gas，再加上之前实际gas，得到现在的实际gas
             actualGas += preGas - gasleft() + postOpUnusedGasPenalty;
+            // 计算cost
             actualGasCost = actualGas * gasPrice;
             uint256 prefund = opInfo.prefund;
-            if (prefund < actualGasCost) {
-                if (mode == IPaymaster.PostOpMode.postOpReverted) {
-                    actualGasCost = prefund;
+            if (prefund < actualGasCost) { // 如果之前计算出来的prefund小于实际的(perfund前面已经扣款了，所以这里如果不够说明超花了，要拒绝)
+                if (mode == IPaymaster.PostOpMode.postOpReverted) { // 如果mode是postOpReverted，则修改实际gascost是prefund，并触发事件。
+                // 这种情况事务不会失败，但是执行会失败，没执行但是扣了款。惩罚策略。
+                    actualGasCost = prefund; 
+                    // 触发prefundTooLow事件
                     _emitPrefundTooLow(opInfo);
                     _emitUserOperationEvent(opInfo, false, actualGasCost, actualGas);
-                } else {
+                } else { // 否则报INNER_REVERT_LOW_PREFUND并revert
                     assembly ("memory-safe") {
                         mstore(0, INNER_REVERT_LOW_PREFUND)
                         revert(0, 32)
                     }
                 }
-            } else {
+            } else { // 否则说明没问题，下面要处理退费。减去实际的费用，即为退费
                 uint256 refund = prefund - actualGasCost;
+                // 增加退费到账户中
                 _incrementDeposit(refundAddress, refund);
+                // 判断执行结果是否是成功
                 bool success = mode == IPaymaster.PostOpMode.opSucceeded;
+                // 触发事件
                 _emitUserOperationEvent(opInfo, success, actualGasCost, actualGas);
             }
         } // unchecked
@@ -1025,6 +1090,7 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
      * The gas price this UserOp agrees to pay.
      * Relayer/block builder might submit the TX with higher priorityFee, but the user should not be affected.
      * @param mUserOp - The userOp to get the gas price from.
+     * 和区块链计算一样，两者取小的
      */
     function _getUserOpGasPrice(
         MemoryUserOp memory mUserOp
@@ -1085,10 +1151,12 @@ contract EntryPoint is IEntryPoint, StakeManager, NonceManager, ERC165, EIP712 {
 
     function _getUnusedGasPenalty(uint256 gasUsed, uint256 gasLimit) internal virtual pure returns (uint256) {
         unchecked {
+            // 获取处罚的gas，要求实际传入的callGasLimit和实际用的不要超过很多。如果超过不到40000则不处罚，返回0
             if (gasLimit <= gasUsed + PENALTY_GAS_THRESHOLD) {
                 return 0;
             }
             uint256 unusedGas = gasLimit - gasUsed;
+            // 如果超过40000，则处罚10%的未使用gas
             uint256 unusedGasPenalty = (unusedGas * UNUSED_GAS_PENALTY_PERCENT) / 100;
             return unusedGasPenalty;
         }
