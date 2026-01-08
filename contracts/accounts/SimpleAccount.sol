@@ -75,6 +75,7 @@ contract SimpleAccount is BaseAccount, TokenCallbackHandler, UUPSUpgradeable, In
     }
 
     // Require the function call went through EntryPoint or owner
+    // 只能被owner和entrypoint调用
     function _requireForExecute() internal view override virtual {
         require(msg.sender == address(entryPoint()) || msg.sender == owner,
             NotOwnerOrEntryPoint(

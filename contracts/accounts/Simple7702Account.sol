@@ -12,6 +12,7 @@ import "../core/BaseAccount.sol";
 /**
  * Simple7702Account.sol
  * A minimal account to be used with EIP-7702 (for batching) and ERC-4337 (for gas sponsoring)
+ * 这个是兼容7702的账户合约
  */
 contract Simple7702Account is BaseAccount, IERC165, IERC1271, ERC1155Holder, ERC721Holder {
 
@@ -28,6 +29,7 @@ contract Simple7702Account is BaseAccount, IERC165, IERC1271, ERC1155Holder, ERC
     /**
      * Make this account callable through ERC-4337 EntryPoint.
      * The UserOperation should be signed by this account's private key.
+     * simpleAccount的逻辑是判断是否和owner相同。
      */
     function _validateSignature(
         PackedUserOperation calldata userOp,
@@ -40,11 +42,12 @@ contract Simple7702Account is BaseAccount, IERC165, IERC1271, ERC1155Holder, ERC
     function isValidSignature(bytes32 hash, bytes memory signature) public virtual view returns (bytes4 magicValue) {
         return _checkSignature(hash, signature) ? this.isValidSignature.selector : bytes4(0xffffffff);
     }
-
+    // 因为是7702，所以this是当前账户地址，当前账户地址也是合约地址
     function _checkSignature(bytes32 hash, bytes memory signature) internal view returns (bool) {
         return ECDSA.recover(hash, signature) == address(this);
     }
-
+    // 只能被自己和entryPoint调用，注意这里的entryPoint地址怎么来的，是这个代理合约的实体部署时就写入的，entrypoint先部署好
+    // simpleAccount有个owner参数是创建好之后通过init方法传入的，这个里面不需要init方法
     function _requireForExecute() internal view virtual override {
         require(
             msg.sender == address(this) ||
