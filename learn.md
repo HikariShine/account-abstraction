@@ -818,7 +818,6 @@ msg.sender 仍然是 EOA 的地址。
 ## 整体调用流程
 
 整个执行过程：
-整个执行过程：
 1. 由Bundler执行handleOps方法，把打包的PackedUserOperation批量提交到链上(一般一段时间打包提交一次)，还有一个参数是beneficiary，这个用于接受本次交易的手续费
 2. 执行校验阶段，循环校验所有的PackedUserOperation(_iterateValidationPhase)
 	3. 执行prepayment校验 _validatePrepayment
@@ -827,7 +826,7 @@ msg.sender 仍然是 EOA 的地址。
 			- verificationGasLimit(这个是_validatePrepayment开始到执行完sender的validate之后消耗的gas限制，这个主要是方法级的限制，同时在调用创建账户时，初始化7702方法时以及账户的validateUserOp时，都使用这个limit。)
 			- paymasterVerificationGasLimit(这个用在verificationGasLimit后，调用paymaster验证方法时用到的limit)
 			- callGasLimit(执行方法调用时的gaslimit)
-			- paymasterPostOpGasLimit()
+			- paymasterPostOpGasLimit(执行paymaster的postOp方法时传入的gasLimit)
 		5. _validateAccountPrepayment校验是否满足prepayment条件，即账户是否有足够的deposite支付prefund。
 			6. _createSenderIfNeeded 原始请求中的sender是当前EOA账户绑定的simpleAccount账户，这里根据initCode和sender执行逻辑，具体可以看注释。如果sender没有代码，则根据initCode创建sender同时要求返回的地址和sender相同。
 			7. 检查用户账户质押的balance是否够prefund，如果不够，则计算一个missingAccountFunds，传给后面_callValidateUserOp方法
@@ -996,16 +995,18 @@ ERC-4337 的 alt-mempool 是去中心化的，bundler 自己承担 gas 风险（
 
 其中包括了stake验证，以及各种访问验证，如paymaster等不允许访问全局存储的限制逻辑，以及和EntryPointSimulations交互的细节，可以看一下。
 
-# 关于EntryPointSimulations的模拟执行和UserOp.ts中的eth_call特殊参数
+# 关于EntryPointSimulations的模拟执行和UserOp.ts中的eth_call特殊参数(debug_traceCall有可能也支持，要看具体的api提供方)
 
 
 ```
-const stateOverride = {
+const stateOverride = { // 整体是个kv结构，key是地址，value是要覆盖的内容，除了code还有很多可以覆盖：https://geth.ethereum.org/docs/interacting-with-geth/rpc/objects#state-override-set
     [entryPointAddress]: {
       code: EntryPointSimulationsJson.deployedBytecode
     }
   }
 const simulationResult = await ethers.provider.send('eth_call', [tx, 'latest', stateOverride])
+// state: 覆盖整个存储映射
+// stateDiff: 覆盖单个存储槽
 ```
 
 文档地址：https://www.quicknode.com/docs/ethereum/eth_call?referrer=grok.com
@@ -1113,3 +1114,292 @@ const result = await provider.send("eth_call", [
 这个技巧的核心就是利用 `eth_call` 的 stateOverride 能力，在不修改链上状态的前提下，**临时把 EntryPoint 地址“变成” EntryPointSimulations**，从而调用到模拟专用方法。
 
 如果你在自己写 bundler 或调试时遇到 revert / 返回值不对，把 `deployedBytecode` 的来源、EntryPoint 版本、RPC 节点类型贴出来，我可以帮你进一步排查。
+
+# bundler验证方案
+
+bundler的链下验证，原理和我之前用的一样，使用debug_traceCall获取执行的字节码，代码在：eth-infinitism/bundler的packages/validation-manager/src/ValidationManager.ts:263
+```
+let tracer
+if (!this.usingErc7562NativeTracer()) {
+    tracer = bundlerCollectorTracer
+}
+const tracerResult = await debug_traceCall(provider, {
+    from: AddressZero,
+    to: this.entryPoint.address,
+    data: handleOpsData,
+    gasLimit: simulationGas,
+    authorizationList: userOp.eip7702Auth == null ? null : [userOp.eip7702Auth]
+} as any, {
+    tracer,
+    stateOverrides: stateOverride
+},
+this.providerForTracer
+)
+```
+这里用到了自定义tracler和stateOverride.
+
+我们看下bundlerCollectorTracer内容：
+```
+export function bundlerCollectorTracer (): BundlerCollectorTracer {
+  return {
+    callsFromEntryPoint: [],
+    currentLevel: null as any,
+    keccak: [],
+    calls: [],
+    logs: [],
+    debug: [],
+    lastOp: '',
+    lastThreeOpcodes: [],
+    // event sent after all validations are done: keccak("BeforeExecution()")
+    stopCollectingTopic: 'bb47ee3e183a558b1a2ff0874b079f3fc5478b7454eacf2bfc5af2ff5878f972',
+    stopCollecting: false,
+    topLevelCallCounter: 0,
+
+    fault (log: LogStep, _db: LogDb): void {
+      this.debug.push('fault depth=', log.getDepth(), ' gas=', log.getGas(), ' cost=', log.getCost(), ' err=', log.getError())
+    },
+
+    result (_ctx: LogContext, _db: LogDb): BundlerTracerResult {
+      return {
+        callsFromEntryPoint: this.callsFromEntryPoint,
+        keccak: this.keccak,
+        logs: this.logs,
+        calls: this.calls,
+        debug: this.debug // for internal debugging.
+      }
+    },
+
+    enter (frame: LogCallFrame): void {
+      if (this.stopCollecting) {
+        return
+      }
+      // this.debug.push('enter gas=', frame.getGas(), ' type=', frame.getType(), ' to=', toHex(frame.getTo()), ' in=', toHex(frame.getInput()).slice(0, 500))
+      this.calls.push({
+        type: frame.getType(),
+        from: toHex(frame.getFrom()),
+        to: toHex(frame.getTo()),
+        method: toHex(frame.getInput()).slice(0, 10),
+        gas: frame.getGas(),
+        value: frame.getValue()
+      })
+    },
+    exit (frame: LogFrameResult): void {
+      if (this.stopCollecting) {
+        return
+      }
+      this.calls.push({
+        type: frame.getError() != null ? 'REVERT' : 'RETURN',
+        gasUsed: frame.getGasUsed(),
+        data: toHex(frame.getOutput()).slice(0, 4000)
+      })
+    },
+
+    // increment the "key" in the list. if the key is not defined yet, then set it to "1"
+    countSlot (list: { [key: string]: number | undefined }, key: any) {
+      list[key] = (list[key] ?? 0) + 1
+    },
+    step (log: LogStep, db: LogDb): any {
+      if (this.stopCollecting) {
+        return
+      }
+      const opcode = log.op.toString()
+
+      const stackSize = log.stack.length()
+      const stackTop3 = []
+      for (let i = 0; i < 3 && i < stackSize; i++) {
+        stackTop3.push(log.stack.peek(i))
+      }
+      this.lastThreeOpcodes.push({ opcode, stackTop3 })
+      if (this.lastThreeOpcodes.length > 3) {
+        this.lastThreeOpcodes.shift()
+      }
+      // this.debug.push(this.lastOp + '-' + opcode + '-' + log.getDepth() + '-' + log.getGas() + '-' + log.getCost())
+      if (log.getGas() < log.getCost() || (
+        // special rule for SSTORE with gas metering
+        opcode === 'SSTORE' && log.getGas() < 2300)
+      ) {
+        this.currentLevel.oog = true
+      }
+
+      if (opcode === 'REVERT' || opcode === 'RETURN') {
+        if (log.getDepth() === 1) {
+          // exit() is not called on top-level return/revent, so we reconstruct it
+          // from opcode
+          const ofs = parseInt(log.stack.peek(0).toString())
+          const len = parseInt(log.stack.peek(1).toString())
+          const data = toHex(log.memory.slice(ofs, ofs + len)).slice(0, 4000)
+          // this.debug.push(opcode + ' ' + data)
+          this.calls.push({
+            type: opcode,
+            gasUsed: 0,
+            data
+          })
+        }
+        // NOTE: flushing all history after RETURN
+        this.lastThreeOpcodes = []
+      }
+
+      if (
+        this.currentLevel != null &&
+        // TODO: This is a hardcoded address of SenderCreator immutable member in EntryPoint. Any change in EntryPoint's code
+        //  requires a change of this address
+        this.currentLevel.topLevelTargetAddress.toLowerCase() === '0xefc2c1444ebcc4db75e7613d20c6a62ff67a167c' &&
+        log.getDepth() === 2
+      ) {
+        if (opcode === 'CALL' || opcode === 'STATICCALL') {
+          const addr = toAddress(log.stack.peek(1).toString(16))
+          const topLevelTargetAddress = toHex(addr)
+          this.currentLevel = this.callsFromEntryPoint[this.topLevelCallCounter] = {
+            // topLevelMethodSig,
+            topLevelTargetAddress,
+            access: {},
+            opcodes: {},
+            extCodeAccessInfo: {},
+            contractSize: {}
+          }
+          this.topLevelCallCounter++
+        }
+      }
+      if (log.getDepth() === 1) {
+        if (opcode === 'CALL' || opcode === 'STATICCALL') {
+          // stack.peek(0) - gas
+          const addr = toAddress(log.stack.peek(1).toString(16))
+          const topLevelTargetAddress = toHex(addr)
+          // stack.peek(2) - value
+          // const ofs = parseInt(log.stack.peek(3).toString())
+          // stack.peek(4) - len
+          // const topLevelMethodSig = toHex(log.memory.slice(ofs, ofs + 4))
+
+          this.currentLevel = this.callsFromEntryPoint[this.topLevelCallCounter] = {
+            // topLevelMethodSig,
+            topLevelTargetAddress,
+            access: {},
+            opcodes: {},
+            extCodeAccessInfo: {},
+            contractSize: {}
+          }
+          this.topLevelCallCounter++
+        } else if (opcode === 'LOG1') {
+          // ignore log data ofs, len
+          const topic = log.stack.peek(2).toString(16)
+          if (topic === this.stopCollectingTopic) {
+            this.stopCollecting = true
+          }
+        }
+        this.lastOp = ''
+        return
+      }
+
+      const lastOpInfo = this.lastThreeOpcodes[this.lastThreeOpcodes.length - 2]
+      // store all addresses touched by EXTCODE* opcodes
+      if (lastOpInfo?.opcode?.match(/^(EXT.*)$/) != null) {
+        const addr = toAddress(lastOpInfo.stackTop3[0].toString(16))
+        const addrHex = toHex(addr)
+        const last3opcodesString = this.lastThreeOpcodes.map(x => x.opcode).join(' ')
+        // only store the last EXTCODE* opcode per address - could even be a boolean for our current use-case
+        // [OP-051]
+        if (last3opcodesString.match(/^(\w+) EXTCODESIZE ISZERO$/) == null) {
+          this.currentLevel.extCodeAccessInfo[addrHex] = opcode
+          // this.debug.push(`potentially illegal EXTCODESIZE without ISZERO for ${addrHex}`)
+        } else {
+          // this.debug.push(`safe EXTCODESIZE with ISZERO for ${addrHex}`)
+        }
+      }
+
+      // not using 'isPrecompiled' to only allow the ones defined by the ERC-4337 as stateless precompiles
+      // [OP-062]
+      const isAllowedPrecompiled: (address: any) => boolean = (address) => {
+        const addrHex = toHex(address)
+        const addressInt = parseInt(addrHex)
+        // this.debug.push(`isPrecompiled address=${addrHex} addressInt=${addressInt}`)
+        return addressInt > 0 && addressInt < 10
+      }
+      // [OP-041]
+      if (opcode.match(/^(EXT.*|CALL|CALLCODE|DELEGATECALL|STATICCALL)$/) != null) {
+        const idx = opcode.startsWith('EXT') ? 0 : 1
+        const addr = toAddress(log.stack.peek(idx).toString(16))
+        const addrHex = toHex(addr)
+        // this.debug.push('op=' + opcode + ' last=' + this.lastOp + ' stacksize=' + log.stack.length() + ' addr=' + addrHex)
+        if (this.currentLevel.contractSize[addrHex] == null && !isAllowedPrecompiled(addr)) {
+          this.currentLevel.contractSize[addrHex] = {
+            contractSize: db.getCode(addr).length,
+            opcode
+          }
+        }
+      }
+
+      // [OP-012]
+      if (this.lastOp === 'GAS' && !opcode.includes('CALL')) {
+        // count "GAS" opcode only if not followed by "CALL"
+        this.countSlot(this.currentLevel.opcodes, 'GAS')
+      }
+      if (opcode !== 'GAS') {
+        // ignore "unimportant" opcodes:
+        if (opcode.match(/^(DUP\d+|PUSH\d+|SWAP\d+|POP|ADD|SUB|MUL|DIV|EQ|LTE?|S?GTE?|SLT|SH[LR]|AND|OR|NOT|ISZERO)$/) == null) {
+          this.countSlot(this.currentLevel.opcodes, opcode)
+        }
+      }
+      this.lastOp = opcode
+
+      if (opcode === 'SLOAD' || opcode === 'SSTORE' || opcode === 'TLOAD' || opcode === 'TSTORE') {
+        const slot = toWord(log.stack.peek(0).toString(16))
+        const slotHex = toHex(slot)
+        const addr = log.contract.getAddress()
+        const addrHex = toHex(addr)
+        let access = this.currentLevel.access[addrHex]
+        if (access == null) {
+          access = {
+            reads: {},
+            writes: {},
+            transientReads: {},
+            transientWrites: {}
+          }
+          this.currentLevel.access[addrHex] = access
+        }
+        if (opcode === 'SLOAD') {
+          // read slot values before this UserOp was created
+          // (so saving it if it was written before the first read)
+          if (access.reads[slotHex] == null && access.writes[slotHex] == null) {
+            access.reads[slotHex] = toHex(db.getState(addr, slot))
+          }
+        } else if (opcode === 'SSTORE') {
+          this.countSlot(access.writes, slotHex)
+        } else if (opcode === 'TLOAD') {
+          this.countSlot(access.transientReads, slotHex)
+        } else if (opcode === 'TSTORE') {
+          this.countSlot(access.transientWrites, slotHex)
+        }
+      }
+
+      if (opcode === 'KECCAK256') {
+        // collect keccak on 64-byte blocks
+        const ofs = parseInt(log.stack.peek(0).toString())
+        const len = parseInt(log.stack.peek(1).toString())
+        // currently, solidity uses only 2-word (6-byte) for a key. this might change..
+        // still, no need to return too much
+        if (len > 20 && len < 512) {
+          // if (len === 64) {
+          this.keccak.push(toHex(log.memory.slice(ofs, ofs + len)))
+        }
+      } else if (opcode.startsWith('LOG')) {
+        const count = parseInt(opcode.substring(3))
+        const ofs = parseInt(log.stack.peek(0).toString())
+        const len = parseInt(log.stack.peek(1).toString())
+        const topics = []
+        for (let i = 0; i < count; i++) {
+          // eslint-disable-next-line @typescript-eslint/restrict-plus-operands
+          topics.push('0x' + log.stack.peek(2 + i).toString(16))
+        }
+        const data = toHex(log.memory.slice(ofs, ofs + len))
+        this.logs.push({
+          topics,
+          data
+        })
+      }
+    }
+  }
+}
+```
+比我那个复杂多了，等后面再仔细研究下
+
+
