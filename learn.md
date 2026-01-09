@@ -822,7 +822,7 @@ msg.sender 仍然是 EOA 的地址。
 2. 执行校验阶段，循环校验所有的PackedUserOperation(_iterateValidationPhase)
 	3. 执行prepayment校验 _validatePrepayment
 		4. 计算几个阶段的提前扣款金额，求和后乘以maxFeePerGas，得到gas费用(单位eth)prefund，保存到userOp中后续使用(_getRequiredPrefund)
-			- preVerificationGas(这个是在_validatePrepayment前，需要用到的gas，没有通过链上计算，只是需要请求时传入，也不会通过调用传入)
+			- preVerificationGas(这个是在_validatePrepayment前，需要用到的gas，没有通过链上计算，只是需要请求时传入，也不会通过调用传入(这里为什么不通过链上计算?是因为除了链上操作之外，一个tx还有一些固定的成本，所以这个需要在模拟阶段验证))
 			- verificationGasLimit(这个是_validatePrepayment开始到执行完sender的validate之后消耗的gas限制，这个主要是方法级的限制，同时在调用创建账户时，初始化7702方法时以及账户的validateUserOp时，都使用这个limit。)
 			- paymasterVerificationGasLimit(这个用在verificationGasLimit后，调用paymaster验证方法时用到的limit)
 			- callGasLimit(执行方法调用时的gaslimit)
@@ -1413,3 +1413,75 @@ Simple7702Account就简单了，通过链上0x04类型的交易直接设置账�
 # 实际测试
 
 部署一个合约C，这个合约可以由另一个账户B操作，我们让A签名，然后由B发起交易把这个代理设置为A账户的代理。再之后我们用账户B向A发起调用，把A账户里的钱转给B。
+
+## EIP7702 gas计算
+
+gasLimit有问题，我这里估算出来是0xb52e，这个是46,382，可以正常通过。但是另一个节点估算是0xb3b0，也就是46000，这个就会报intrinsic gas too low。但实际gas使用只有36,804，都比这两个低，为什么46000会失败呢
+
+你的兩個估算值（0xb52e = 46,382 和 0xb3b0 = 46,000）差異不大，但其中一個會導致 "intrinsic gas too low" 失敗，這在 EIP-7702 (type 0x04) 交易中很常見，尤其牽涉到不同節點實現的差異。實際 gasUsed 只有 36,804（明顯低於兩個估算值）也不意外，因為 intrinsic gas 是預先檢查的固定開銷，與執行後的淨消耗（扣除 refund）是兩回事。下面我一步步解釋原因，並給出解決建議。
+
+### 1. **Intrinsic Gas 的計算公式（來自 EIP-7702 規範）**
+EIP-7702 的 intrinsic gas 比普通交易高，主要因為 `authorization_list` 的額外成本。公式如下：
+
+- **基礎成本**（繼承 EIP-2930）：
+  ```
+  21,000 + (16 * 非零 calldata 字節數) + (4 * 零 calldata 字節數) + (1,900 * access list 儲存鍵數) + (2,400 * access list 地址數)
+  ```
+  - 這部分通常 21,000 + 幾百到幾千（視你的 calldata 長度，例如 batch execute 的 calldata 可能 100–500 字節，成本 400–8,000 gas）。
+
+- **授權列表額外成本**：
+  ```
+  25,000 * authorization_list 長度  （PER_EMPTY_ACCOUNT_COST = 25,000 per auth）
+  ```
+  - 這是 **worst-case** 收取：假設每個 authorization 都需要「創建」一個空帳號（即使實際不是）。
+  - 如果 authorization 帳號已存在（非空），執行時會 refund 12,500 gas per auth（PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST = 25,000 - 12,500）。
+  - 即使 authorization 無效、重複或多個，也全額收取（不 refund 那些）。
+
+- **總 intrinsic gas 示例**（假設你的 authorization_list 長度=1，calldata 短）：
+  - 基礎：21,000 + 1,600（100 非零字節）= 22,600
+  - 額外：25,000
+  - 總：47,600 gas
+  - 如果你的 calldata 更短（比如 50 字節），總可能降到 46,000 左右；如果 access list 有，會更高。
+
+你的估算值都在 46,000 附近，很可能就是這個級別。但注意：**intrinsic gas 是預先檢查**，如果 gasLimit < intrinsic，交易連執行階段都不進，直接失敗（不會計算 refund）。實際 gasUsed (36,804) 是執行後的淨值（總消耗 - refund），所以它可以低於 intrinsic（因為 refund 了部分）。
+
+### 2. **為什麼 46,000 會失敗，但 36,804 是實際使用？**
+- **失敗原因**：在出問題的那個節點上，計算出的 intrinsic gas > 46,000（例如 46,100 或更高），但你的 gasLimit 設成 46,000，所以預檢查失敗。EIP-7702 的 worst-case 收取讓 intrinsic 偏高，執行時才 refund。
+  - 例如：intrinsic = 47,600，執行中花了 50,000，但 refund 13,196（12,500 + 其他），淨 gasUsed = 36,804。即使實際淨低，gasLimit 必須先蓋過 47,600 才能進執行。
+- **估算不準確**：`eth_estimateGas` 在 EIP-7702 上常低估（underestimate），因為它模擬執行但沒完全算 worst-case intrinsic。有些節點會直接在 estimate 時報 "intrinsic gas too low"（即使實際可行）。
+- **實際 gasUsed 低的原因**：執行階段有 refund（例如 authorization 帳號已存在，refund 12,500+），加上其他如 SSTORE 清零的 refund（上限 50% 總消耗）。你的 36,804 很可能就是 total spent (≈49,000) - refund (≈12,196)。
+
+### 3. **為什麼兩個節點估算不同（46,382 vs 46,000），一個成功一個失敗？**
+這是 **節點實現差異**（node implementation differences），特別在 EIP-7702 早期（2025–2026 年 Pectra 升級後）。從 Ethereum 社區討論和 GitHub issue：
+- **Erigon 節點的已知 bug**：Erigon（常見於某些 RPC 提供商或自建節點）對 EIP-7702 的 `eth_estimateGas` 有問題，會低估或直接在估算時失敗於 "intrinsic gas too low"，即使在 Geth 上正常。你的 46,000 很可能來自 Erigon-based 節點，它沒正確模擬 authorization 的 worst-case 成本，給了太低的估算值，導致你設 gasLimit=46,000 時驗證失敗。
+- **Geth 節點較準**：Geth（主流，如 Infura/Alchemy 默认）處理較好，你的 46,382 可能來自 Geth，它多算了點 buffer（差 382 gas，可能小 calldata 差異或 rounding），夠蓋過 intrinsic。
+- **其他因素**：
+  - 不同節點的狀態不一致（例如 authorization 帳號是否 "cold"，影響 +2,600 gas）。
+  - RPC 提供商差異：如果一個是 Erigon fork，另一個 Geth，估算就會不一樣。
+  - 沒有提及特定節點差異的 EIP 規範，但社區報告（如 GitHub #14137）確認 Erigon 在 Sepolia/testnet 上有此 issue。
+
+### 4. **解決建議**
+- **永遠加 buffer**：別完全信 `eth_estimateGas`，尤其 EIP-7702。建議：
+  ```ts
+  const estimated = await provider.estimateGas(tx);
+  tx.gasLimit = estimated * 120n / 100n;  // +20%（或 +30% 到 150% 如果 Erigon）
+  // 或固定起步：如果 estimated < 50_000n，強制設 60_000n
+  ```
+  - 你的情況：46,000 + 20% ≈ 55,200，應該穩過。
+
+- **分步操作**：
+  1. 先發一個純 set delegation 的 tx（data="0x"，只帶 authorizationList），gas 低（intrinsic ≈21,000 + 25,000 =46,000），估算較準。
+  2. 之後用 type 2 tx 呼叫 EOA（已 delegate），estimateGas 會準很多（無 extra intrinsic）。
+
+- **切換 RPC**：用 Geth-based（如 Alchemy/Infura 的最新版），避開 Erigon。測試時用 Hardhat fork 主網/Sepolia，確保支援完整 Pectra。
+
+- **手動計算 intrinsic**（驗證用）：
+  - 用 ethers.js v6：`await provider.estimateGas({ ...tx, gasLimit: undefined })` 但忽略 bug。
+  - 或解析 raw tx 計算：calldata 長度 * (16/4) + 21,000 + 25,000 * auth 數。
+  - 如果你提供 raw tx hex，我可以幫算精確值。
+
+如果告訴我你的 RPC 提供商（e.g., Infura, Alchemy, 自建）、authorization_list 長度、calldata 長度，或 raw tx 前綴，我能更精準分析。总之，這是 EIP-7702 初期常見的節點 bug，不是你的 tx 問題。
+
+## 382 gas的差额来源
+ 
+382 gas 差額沒有公開的“确切”來源或引用（可能只是你的環境特有，或未被記錄的實現細節）。它最可能來自 EIP-2929 的 cold account access 成本（2,600 gas）在估算模擬中的部分應用或 rounding 誤差（如節點對帳號狀態的保守假設）。如果你能提供你的 RPC 供應商、完整 raw tx hex，或測試環境細節，我可以再深入調查（例如模擬計算）。如果這是 bug，建議在 Erigon/Geth GitHub 開 issue 報告你的數據。
