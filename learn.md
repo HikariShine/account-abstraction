@@ -1483,5 +1483,15 @@ EIP-7702 的 intrinsic gas 比普通交易高，主要因為 `authorization_list
 如果告訴我你的 RPC 提供商（e.g., Infura, Alchemy, 自建）、authorization_list 長度、calldata 長度，或 raw tx 前綴，我能更精準分析。总之，這是 EIP-7702 初期常見的節點 bug，不是你的 tx 問題。
 
 ## 382 gas的差额来源
- 
+
 382 gas 差額沒有公開的“确切”來源或引用（可能只是你的環境特有，或未被記錄的實現細節）。它最可能來自 EIP-2929 的 cold account access 成本（2,600 gas）在估算模擬中的部分應用或 rounding 誤差（如節點對帳號狀態的保守假設）。如果你能提供你的 RPC 供應商、完整 raw tx hex，或測試環境細節，我可以再深入調查（例如模擬計算）。如果這是 bug，建議在 Erigon/Geth GitHub 開 issue 報告你的數據。
+
+# 关于代理合约7702的一些问题
+
+## eoa的合约实现不支持转账
+
+如果一个合约既没有实现 payable的receive() 函数，也没有实现 payable 的 fallback() 函数，那么它无法通过普通交易接收 ETH。任何试图直接发送 ETH 到这个合约的交易（例如通过钱包的“发送 ETH”、.transfer()、.send() 或 .call{value: ...}("")）都会 revert（回滚），ETH 会退回给发送者。
+
+那么问题来了，当一个eoa账户代理到一个这种合约时，其他人向这个账户发送代币时会发生什么事情呢？
+
+结论是会失败，发送eth其实也是一个调用，还是会调用到合约方法的，但是最终会revert。
